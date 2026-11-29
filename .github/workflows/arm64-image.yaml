@@ -36,6 +36,13 @@ jobs:
           go-version: '1.26.11'
           cache-dependency-path: backend/go.sum
 
+      # pyarrow 21 has no Python 3.14 wheel and cannot build from source on
+      # the runner. Pin the whole verify job to a supported interpreter.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Test backend
         working-directory: backend
         run: go test -race -count=1 ./...
