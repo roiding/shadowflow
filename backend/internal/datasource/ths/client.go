@@ -29,8 +29,14 @@ const (
 	defaultMinInterval    = 1 * time.Second
 	maxPageBudget         = limitup.MaxPoolPages
 	maxBodyLimit          = 4 << 20
-	maxIntradayCacheAge   = 15 * time.Second
+	maxIntradayCacheAge   = 30 * time.Second
 )
+
+type intradayFlight struct {
+	done     chan struct{}
+	snapshot limitup.IntradaySnapshot
+	err      error
+}
 
 type Client struct {
 	baseURL       string
@@ -39,8 +45,10 @@ type Client struct {
 	pageLimit     int
 	clock         func() time.Time
 	intradayMu    sync.Mutex
-	intraday      *limitup.IntradaySnapshot
-	intradayPools *limitup.IntradaySnapshot
+	intradayByKey map[string]limitup.IntradaySnapshot
+	poolsByKey    map[string]limitup.IntradaySnapshot
+	intradayKeys  map[string]*intradayFlight
+	poolKeys      map[string]*intradayFlight
 }
 
 func NewClient(baseURL string, httpClient *http.Client) *Client {
@@ -53,11 +61,15 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 		transportClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Client{
-		baseURL:     targetURL,
-		httpClient:  transportClient,
-		minInterval: defaultMinInterval,
-		pageLimit:   defaultPageLimit,
-		clock:       time.Now,
+		baseURL:       targetURL,
+		httpClient:    transportClient,
+		minInterval:   defaultMinInterval,
+		pageLimit:     defaultPageLimit,
+		clock:         time.Now,
+		intradayByKey: make(map[string]limitup.IntradaySnapshot),
+		poolsByKey:    make(map[string]limitup.IntradaySnapshot),
+		intradayKeys:  make(map[string]*intradayFlight),
+		poolKeys:      make(map[string]*intradayFlight),
 	}
 }
 
@@ -369,16 +381,29 @@ func (client *Client) FetchSealedToday(ctx context.Context, scope string) (limit
 		return limitup.IntradaySnapshot{}, fmt.Errorf("%w: unsupported market scope %s", limitup.ErrInvalid, scope)
 	}
 	now := client.clock().In(limitup.Shanghai())
-	client.intradayMu.Lock()
-	if client.intraday != nil && now.Sub(client.intraday.FetchedAt) >= 0 && now.Sub(client.intraday.FetchedAt) < maxIntradayCacheAge &&
-		client.intraday.Scope == scope && client.intraday.TradeDate == now.Format("2006-01-02") {
-		cached := cloneIntradaySnapshot(client.intraday)
-		client.intradayMu.Unlock()
-		return cached, nil
-	}
-	client.intradayMu.Unlock()
-
 	date := now.Format("2006-01-02")
+	cacheKey := date + ":" + scope
+	client.intradayMu.Lock()
+	if client.intradayKeys == nil {
+		client.intradayKeys = make(map[string]*intradayFlight)
+	}
+	if client.intradayByKey == nil {
+		client.intradayByKey = make(map[string]limitup.IntradaySnapshot)
+	}
+	if cached, exists := client.intradayByKey[cacheKey]; exists &&
+		now.Sub(cached.FetchedAt) >= 0 && now.Sub(cached.FetchedAt) < maxIntradayCacheAge {
+		client.intradayMu.Unlock()
+		return cloneIntradaySnapshot(&cached), nil
+	}
+	if flight := client.intradayKeys[cacheKey]; flight != nil {
+		client.intradayMu.Unlock()
+		return waitIntradayFlight(ctx, flight)
+	}
+	flight := &intradayFlight{done: make(chan struct{})}
+	client.intradayKeys[cacheKey] = flight
+	client.intradayMu.Unlock()
+	defer client.finishIntradayKey(cacheKey, flight)
+
 	dateDigits := now.Format("20060102")
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -394,13 +419,13 @@ func (client *Client) FetchSealedToday(ctx context.Context, scope string) (limit
 				SealedCount: len(result.Events), Events: result.Events,
 			}
 			client.intradayMu.Lock()
-			client.intraday = &snapshot
+			client.intradayByKey[cacheKey] = snapshot
 			client.intradayMu.Unlock()
-			return snapshot, nil
+			return publishIntradayFlight(flight, snapshot, nil)
 		}
 		lastErr = err
 	}
-	return limitup.IntradaySnapshot{}, lastErr
+	return publishIntradayFlight(flight, limitup.IntradaySnapshot{}, lastErr)
 }
 
 // FetchIntradayToday reads the currently sealed, broken and limit-down pools.
@@ -411,17 +436,29 @@ func (client *Client) FetchIntradayToday(ctx context.Context, scope string) (lim
 		return limitup.IntradaySnapshot{}, fmt.Errorf("%w: unsupported market scope %s", limitup.ErrInvalid, scope)
 	}
 	now := client.clock().In(limitup.Shanghai())
-	client.intradayMu.Lock()
-	if client.intradayPools != nil && now.Sub(client.intradayPools.FetchedAt) >= 0 &&
-		now.Sub(client.intradayPools.FetchedAt) < maxIntradayCacheAge &&
-		client.intradayPools.Scope == scope && client.intradayPools.TradeDate == now.Format("2006-01-02") {
-		cached := cloneIntradaySnapshot(client.intradayPools)
-		client.intradayMu.Unlock()
-		return cached, nil
-	}
-	client.intradayMu.Unlock()
-
 	date := now.Format("2006-01-02")
+	cacheKey := date + ":" + scope
+	client.intradayMu.Lock()
+	if client.poolKeys == nil {
+		client.poolKeys = make(map[string]*intradayFlight)
+	}
+	if client.poolsByKey == nil {
+		client.poolsByKey = make(map[string]limitup.IntradaySnapshot)
+	}
+	if cached, exists := client.poolsByKey[cacheKey]; exists &&
+		now.Sub(cached.FetchedAt) >= 0 && now.Sub(cached.FetchedAt) < maxIntradayCacheAge {
+		client.intradayMu.Unlock()
+		return cloneIntradaySnapshot(&cached), nil
+	}
+	if flight := client.poolKeys[cacheKey]; flight != nil {
+		client.intradayMu.Unlock()
+		return waitIntradayFlight(ctx, flight)
+	}
+	flight := &intradayFlight{done: make(chan struct{})}
+	client.poolKeys[cacheKey] = flight
+	client.intradayMu.Unlock()
+	defer client.finishIntradayKey(cacheKey, flight)
+
 	dateDigits := now.Format("20060102")
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -431,7 +468,7 @@ func (client *Client) FetchIntradayToday(ctx context.Context, scope string) (lim
 			continue
 		}
 		if err := client.sleep(ctx); err != nil {
-			return limitup.IntradaySnapshot{}, err
+			return publishIntradayFlight(flight, limitup.IntradaySnapshot{}, err)
 		}
 		broken, err := client.readIntradayPages(ctx, date, dateDigits, scope, limitup.PoolBroken)
 		if err != nil {
@@ -439,7 +476,7 @@ func (client *Client) FetchIntradayToday(ctx context.Context, scope string) (lim
 			continue
 		}
 		if err := client.sleep(ctx); err != nil {
-			return limitup.IntradaySnapshot{}, err
+			return publishIntradayFlight(flight, limitup.IntradaySnapshot{}, err)
 		}
 		down, err := client.readIntradayPages(ctx, date, dateDigits, scope, limitup.PoolDown)
 		if err != nil {
@@ -478,11 +515,38 @@ func (client *Client) FetchIntradayToday(ctx context.Context, scope string) (lim
 			DownCount: len(down.Events), DownEvents: down.Events,
 		}
 		client.intradayMu.Lock()
-		client.intradayPools = &snapshot
+		client.poolsByKey[cacheKey] = snapshot
 		client.intradayMu.Unlock()
-		return snapshot, nil
+		return publishIntradayFlight(flight, snapshot, nil)
 	}
-	return limitup.IntradaySnapshot{}, lastErr
+	return publishIntradayFlight(flight, limitup.IntradaySnapshot{}, lastErr)
+}
+
+func publishIntradayFlight(flight *intradayFlight, snapshot limitup.IntradaySnapshot, err error) (limitup.IntradaySnapshot, error) {
+	flight.snapshot = cloneIntradaySnapshot(&snapshot)
+	flight.err = err
+	close(flight.done)
+	return snapshot, err
+}
+
+func waitIntradayFlight(ctx context.Context, flight *intradayFlight) (limitup.IntradaySnapshot, error) {
+	select {
+	case <-ctx.Done():
+		return limitup.IntradaySnapshot{}, ctx.Err()
+	case <-flight.done:
+		return cloneIntradaySnapshot(&flight.snapshot), flight.err
+	}
+}
+
+func (client *Client) finishIntradayKey(key string, flight *intradayFlight) {
+	client.intradayMu.Lock()
+	if client.intradayKeys[key] == flight {
+		delete(client.intradayKeys, key)
+	}
+	if client.poolKeys[key] == flight {
+		delete(client.poolKeys, key)
+	}
+	client.intradayMu.Unlock()
 }
 
 func cloneIntradaySnapshot(snapshot *limitup.IntradaySnapshot) limitup.IntradaySnapshot {

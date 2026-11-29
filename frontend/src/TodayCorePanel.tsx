@@ -15,6 +15,7 @@ import {
 
 import { api } from './api/client'
 import { MetricHint } from './MetricHint'
+import type { LimitUpTodayDarkMoney } from './api/limitup'
 import type {
   LimitUpTodayCore,
   LimitUpTodayMember,
@@ -54,6 +55,53 @@ function formatSnapshotTime(value: string | undefined): string {
   })
 }
 
+function shanghaiDarkMoneyRequest(
+  value: string | undefined,
+  now = new Date(),
+): { tradeDate: string; at: string } | null {
+  if (!value) return null
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return null
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(parsed)
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((item) => item.type === type)?.value ?? ''
+  const tradeDate = `${part('year')}-${part('month')}-${part('day')}`
+  const todayParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now)
+  const todayPart = (type: Intl.DateTimeFormatPartTypes) =>
+    todayParts.find((item) => item.type === type)?.value ?? ''
+  const today = `${todayPart('year')}-${todayPart('month')}-${todayPart('day')}`
+  if (!tradeDate || tradeDate > today) return null
+  const minuteOfDay = Number(part('hour')) * 60 + Number(part('minute'))
+  let bucketMinute = -1
+  if (minuteOfDay >= 9 * 60 + 35 && minuteOfDay <= 11 * 60 + 30) {
+    bucketMinute = 9 * 60 + 35 + Math.floor((minuteOfDay - (9 * 60 + 35)) / 5) * 5
+  } else if (minuteOfDay > 11 * 60 + 30 && minuteOfDay < 13 * 60 + 5) {
+    bucketMinute = 11 * 60 + 30
+  } else if (minuteOfDay >= 13 * 60 + 5 && minuteOfDay <= 15 * 60) {
+    bucketMinute = 13 * 60 + 5 + Math.floor((minuteOfDay - (13 * 60 + 5)) / 5) * 5
+  } else if (minuteOfDay > 15 * 60) {
+    bucketMinute = 15 * 60
+  }
+  if (bucketMinute < 0) return null
+  return {
+    tradeDate,
+    at: `${String(Math.floor(bucketMinute / 60)).padStart(2, '0')}:${String(bucketMinute % 60).padStart(2, '0')}`,
+  }
+}
+
 function formatSignedPercentPoint(value: number | null | undefined, fractionDigits = 2): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '--'
   return `${value > 0 ? '+' : ''}${value.toFixed(fractionDigits)}%`
@@ -65,6 +113,20 @@ function formatMoney(value: number | null | undefined): string {
   if (absolute >= 100_000_000) return `${(value / 100_000_000).toFixed(2)}亿`
   if (absolute >= 10_000) return `${(value / 10_000).toFixed(0)}万`
   return value.toFixed(0)
+}
+
+function quoteStatusLabel(
+  status: string | undefined,
+  liveCandidate: boolean,
+  liveUnavailable: boolean,
+): string {
+  if (status === 'ready') return '已补展示'
+  if (status === 'partial') return '部分已补'
+  if (status === 'failed') return '读取失败'
+  if (status === 'empty') return '无候选'
+  if (status === 'disabled') return '未启用'
+  if (liveUnavailable) return '读取失败'
+  return liveCandidate ? '已补展示' : '未读取行情'
 }
 
 function coreRankClass(rank: number): string {
@@ -386,7 +448,7 @@ function CandidateTable({
   onOpenStock,
   candidates: candidateInput,
   title = '外溢待选',
-  description = '先按实时多主线与历史特异性选股，再用启动承接、剩余空间、换手、量比、主力和暗盘资金排序；换手、主力和暗盘资金按个股自身同一时点历史分位，量比直接使用东财自身基准，已触板未封会扣分，近期涨停次数本身不加分；暗盘只对粗筛后的少量候选请求，不是推荐。',
+  description = '名次由当日封板/炸板/跌停事件加本地历史证据决定：方向强度、题材归属和去重共同涨停日先算完并定序，行情只给最终候选补展示字段，取不到行情也不改变名次；近期涨停次数本身不加分。',
 }: {
   network: LimitUpTodayNetwork
   onOpenStock: (code: string, name: string) => void
@@ -395,11 +457,28 @@ function CandidateTable({
   description?: string
 }) {
   const candidates = candidateInput ?? network.candidates ?? []
+  const [darkMoneyByCode, setDarkMoneyByCode] = useState<Record<string, LimitUpTodayDarkMoney>>({})
+  const [darkMoneyPendingCode, setDarkMoneyPendingCode] = useState('')
+  const [darkMoneyErrors, setDarkMoneyErrors] = useState<Record<string, string>>({})
+  const darkMoneyAbortRef = useRef<AbortController | null>(null)
   const headingId = useId()
+  const snapshotIdentity = `${network.trade_date}:${network.snapshot_at}`
+  const snapshotIdentityRef = useRef(snapshotIdentity)
+  const snapshotIdentityChanged = snapshotIdentityRef.current !== snapshotIdentity
+  snapshotIdentityRef.current = snapshotIdentity
   const mainlineNameByCode = useMemo(
     () => new Map((network.theme_mainline ?? []).map((theme) => [theme.code, theme.name])),
     [network.theme_mainline],
   )
+  useEffect(() => {
+    if (!snapshotIdentityChanged) return
+    darkMoneyAbortRef.current?.abort()
+    darkMoneyAbortRef.current = null
+    setDarkMoneyByCode({})
+    setDarkMoneyPendingCode('')
+    setDarkMoneyErrors({})
+  }, [snapshotIdentity, snapshotIdentityChanged])
+  useEffect(() => () => darkMoneyAbortRef.current?.abort(), [])
   if (candidates.length === 0) {
     return null
   }
@@ -421,32 +500,33 @@ function CandidateTable({
               <th>
                 <span className="linkage-column-label">
                   综合分
-                  <MetricHint label="外溢综合分" formula="100 × (30% 盘中承接 + 40% 主线项 + 20% 历史 + 10% 覆盖) × 风险折价">
-                    有候选行情时，盘中承接占 30%、主线项占 40%、历史特异性占 20%、关联覆盖占 10%。主线项在单主线表内使用该主线的贴合分，在跨主线表内使用多主线共振分。盘中承接衡量启动后的承接质量与剩余空间，不奖励接近涨停，也不把触板当成加分；已触板未封会扣分。换手、主力和暗盘资金使用每只股票最近20个交易日、同一5分钟时点的自身历史分位，样本少于5日时不参与该项，不用其他股票补位；量比直接使用东财已按个股自身近5日基准计算的字段，不再做跨股票分位。暗盘资金只对粗筛后仍可能进入前 N 的少量候选请求一次；超时或部分失败时降级为不含暗盘的结果并标记状态，不会为了一个展示字段阻塞整批。历史特异性用 φ 相关系数衡量候选是否专门跟随今日核心，已扣除双方各自封板频率并收缩稀疏样本。ST、上市不足60日、低换手、追涨和资金流出等风险只做最多 15% 的折价，不作为正分。股票近一年涨停次数本身不直接加分；行情不可用时实时项退出，其余三项重新归一化并明确标记为“仅历史观察”。
+                  <MetricHint label="外溢综合分" formula="100 × (1 − Π(1 − q)) × 炸板折价；q = 1 − (1 − E)^(1/n)，E = M × 题材归属 × (0.60 + 0.40 × H)">
+                    每条命中方向给出 E = 方向强度 M × (0.60 + 0.40 × H)：60% 是题材归属成立的底座，40% 来自窗口内去重共同涨停日 H = K/(K+5)。E 按该方向封板成员数 n 分摊成单成员份额 q = 1 − (1 − E)^(1/n)；每只封板成员即使带多个标签也只提供最强一份 q，最后在成员并集上做有界乘积组合 100 × (1 − Π(1 − q))。当前在炸板池的候选乘 0.8 折价。乘积是有界排序组合，不是涨停概率；个股自身历史涨停次数不加分也不扣分；风险提示只做展示，不折分。
                   </MetricHint>
                 </span>
               </th>
               <th>
                 <span className="linkage-column-label">
-                  盘中确认
-                  <MetricHint label="盘中确认" formula="启动承接 30% + 剩余空间 20% + 换手自身历史分位 15% + 量比 10% + 主力资金自身历史分位 10% + 暗盘资金自身历史分位 15%；触板未封扣 20%">
-                    先按“盘中确认满分且无风险折价”的理论上界分批读取东财行情和自身历史，只有当前第 N 名不含暗盘的真实分严格高于所有未取数候选的上界加暗盘最大增量才停止；同分继续读取。粗筛后只对仍可能进入前 N 的少量候选请求一次暗盘资金；暗盘超时或部分失败时降级为不含暗盘的结果并标记状态，不阻塞整批；行情或自身历史不完整会明确失败。启动承接按涨幅相对涨停幅度的早期确认计算，剩余空间按距涨停的绝对空间计算；不再把涨幅进度或触板当成正向加分。换手、主力和暗盘资金按每只股票最近20个交易日、同一5分钟时点的自身历史计算分位，避免把不同股票的日常流动性水平放在一起比较；样本少于5日时不参与该项，不借用其他股票的分位。量比直接使用行情供应商的自身基准值（东财 f10 或同花顺 1771976，两者同尺度），它已经是个股当前累计成交量相对自身近期同时段均量的比较。距涨停按前收和板块涨跌幅计算：主板普通与主板 ST 10%、创业板/科创板 20%、北交所 30%。盘中最高价达到按前收四舍五入后的涨停价即标记触板；已触板但当前未封属于失败板观察，盘中确认扣 20%。缺少行情时本列显示“仅历史观察”，不能把历史分当成盘中确认。
+                  行情展示
+                  <MetricHint label="行情展示" formula="仅展示字段，不参与总分">
+                    排名确定后只对最终候选读一次批量行情快照，用来补充涨跌幅、距涨停、换手、量比、成交额等展示字段。取不到行情、供应商失败或字段缺失只会把状态标为部分/失败，不改变分数和顺序；暗盘资金不自动请求。距涨停按前收和板块涨跌幅计算：主板普通与主板 ST 10%、创业板/科创板 20%、北交所 30%。盘中最高价达到按前收四舍五入后的涨停价即标记触板；已触板但当前未封属于失败板观察。缺少行情时本列显示“行情缺失”，名次保持本地排名。
+                  </MetricHint>
+                </span>
+              </th>
+              <th>暗盘资金</th>
+              <th>
+                <span className="linkage-column-label">
+                  方向证据
+                  <MetricHint label="方向证据" formula="每条方向 E = M × (0.60 + 0.40 × H)，M 是该方向固定区间强度">
+                    列出候选命中的每条当日方向：M 为该方向的封板规模、超额集中度、封板质量与时效的乘积，取值固定在 0..1，不按本次最强方向归一化。归属成立即得 60% 底座，历史增强只来自窗口内可核实的同题材共同封板。同一只封板成员即使带多个标签，也只对候选提供最强的一份证据。
                   </MetricHint>
                 </span>
               </th>
               <th>
                 <span className="linkage-column-label">
-                  多主线共振
-                  <MetricHint label="多主线共振" formula="1 − Π(1 − 单主线贴合)">
-                    多主线共振把候选命中的每一条实时主线当作独立证据：同时命中越多，分数越高但边际收益递减。它不再使用最强80%+次强20%的固定主次结构。
-                  </MetricHint>
-                </span>
-              </th>
-              <th>
-                <span className="linkage-column-label">
-                  历史特异性
-                  <MetricHint label="历史特异性" formula="top3 φ × 核心度 × o/(o+2) 的均值">
-                    φ 衡量候选与今日封板核心的同日封板关联是否高于双方各自封板频率带来的偶然共现。负值截零，单次共现按 o/(o+2) 收缩；只保留最强 3 条关系取均值，并在本批候选中归一化。该项只看历史关系，不等于今日实时强度。
+                  去重共同涨停日
+                  <MetricHint label="去重共同涨停日" formula="K / (K + 5)；K 是合格成员边共同日的并集">
+                    只统计窗口内候选与当前封板成员同日涨停、且当日分类记录里两者都带同一题材的交易日。每条成员边至少要有两个共同日才合格，多成员的日期取并集去重，不按成员数累加。当日分类缺失不能补成同题材证据，今天的累计标签也不会回填历史。φ、lift 等相关性只在股票研究页作为诊断值，不进入评分。
                   </MetricHint>
                 </span>
               </th>
@@ -454,9 +534,9 @@ function CandidateTable({
               <th>历史股性</th>
               <th>
                 <span className="linkage-column-label">
-                  风险扣分
-                  <MetricHint label="风险扣分" formula="0 = 未命中风险规则；越高越需要人工复核">
-                    风险扣分由盘中追涨、已触板未封、距涨停空间不足、主力或暗盘资金净流出、资金处于自身历史后10%、换手处于自身历史前10%、量比过热、历史样本不足、ST、上市不足60日、低流动性等规则累计；它不是买入信号。风险只让综合分最多折价 15%，具体扣分和命中原因逐行展示。
+                  风险提示
+                  <MetricHint label="风险提示" formula="0 = 未命中风险规则；数值越高越需要人工复核，不扣综合分">
+                    风险提示来自本次可用的展示行情与本地股性，包括跌幅、接近涨停、已触板未封、主力净流出、换手与量比、ST、上市不足60日和低流动性等。未读取的暗盘资金与历史分位不参与检查；行情缺失本身也不是风险证据。该提示不改变综合分和名次；综合分中的炸板池折价单独按 20% 计算。
                   </MetricHint>
                 </span>
               </th>
@@ -466,8 +546,11 @@ function CandidateTable({
           <tbody>
             {candidates.map((candidate, index) => {
               const riskFlags = candidate.risk_flags ?? []
-              const riskDiscount = (1 - (candidate.risk_score ?? 1)) * 15
               const riskPenalty = candidate.risk_penalty ?? (1 - (candidate.risk_score ?? 1)) * 100
+              const evidence = candidate.theme_evidence ?? []
+              const maxCommonDays = evidence.reduce((best, item) => Math.max(best, item.common_days), 0)
+              const qualifiedEdges = evidence.reduce((sum, item) => sum + item.qualified_edges, 0)
+              const brokenDiscount = candidate.broken_discount ?? 0
               const mainlineValue = candidate.mainline_score ?? 0
               const matchedMainlines = (candidate.mainline_codes ?? [])
                 .map((code) => mainlineNameByCode.get(code))
@@ -482,9 +565,9 @@ function CandidateTable({
                   <td>
                     <strong>{formatNumber(candidate.score, 1)}</strong>
                     <small className="today-core-subscore">
-                      主 {formatNumber(mainlineValue * 100, 0)}
-                      {' · '}实 {formatNumber((candidate.live_score ?? 0) * 100, 0)}
-                      {' · '}史 {formatNumber((candidate.history_score ?? 0) * 100, 0)}
+                      方向 {formatNumber(mainlineValue * 100, 0)}
+                      {' · '}共同日 {maxCommonDays}
+                      {brokenDiscount > 0 ? ` · 炸板 −${formatNumber(brokenDiscount * 100, 0)}%` : ''}
                     </small>
                   </td>
                   <td className="today-core-candidate-live">
@@ -528,9 +611,6 @@ function CandidateTable({
                         {candidate.dark_money !== null && candidate.dark_money !== undefined ? (
                           <small className={candidate.dark_money > 0 ? 'positive' : candidate.dark_money < 0 ? 'negative' : ''}>
                             暗盘 {formatMoney(candidate.dark_money)}
-                            {candidate.dark_money_pct !== null && candidate.dark_money_pct !== undefined
-                              ? ` · 占成交 ${formatPercentPoint(candidate.dark_money_pct)}`
-                              : ''}
                           </small>
                         ) : (
                           <small>暗盘资金 --</small>
@@ -538,10 +618,84 @@ function CandidateTable({
                       </>
                     ) : (
                       <>
-                        <span className="today-core-observe">仅历史观察</span>
-                        <small>{network.live_candidate ? '该股行情缺失' : '未读取候选行情'}</small>
+                        <span className="today-core-observe">行情缺失</span>
+                        <small>名次不变，按本地排名展示</small>
                       </>
                     )}
+                  </td>
+                  <td>
+                    <strong>
+                      {formatMoney(candidate.dark_money ?? darkMoneyByCode[candidate.code]?.dark_money)}
+                    </strong>
+                    <small>
+                      {darkMoneyByCode[candidate.code]
+                        ? darkMoneyByCode[candidate.code].available ? '累计净额' : '本次不可用'
+                        : '默认不读取'}
+                    </small>
+                    <button
+                      type="button"
+                      className="today-core-candidate-open"
+                      disabled={darkMoneyPendingCode === candidate.code}
+                      onClick={async () => {
+                        if (darkMoneyPendingCode) return
+                        const requestSnapshot = snapshotIdentityRef.current
+                        const request = shanghaiDarkMoneyRequest(network.snapshot_at)
+                        if (!request) {
+                          setDarkMoneyErrors((current) => ({
+                            ...current,
+                            [candidate.code]: '快照尚无已完成的暗盘交易桶',
+                          }))
+                          return
+                        }
+                        const controller = new AbortController()
+                        darkMoneyAbortRef.current?.abort()
+                        darkMoneyAbortRef.current = controller
+                        setDarkMoneyPendingCode(candidate.code)
+                        setDarkMoneyErrors((current) => ({ ...current, [candidate.code]: '' }))
+                        try {
+                          const payload = await api.limitUpTodayDarkMoney(
+                            candidate.code,
+                            request.tradeDate,
+                            request.at,
+                            controller.signal,
+                          )
+                          if (snapshotIdentityRef.current !== requestSnapshot) return
+                          const data = payload.data
+                          if (!data) throw new Error('暗盘资金为空')
+                          setDarkMoneyByCode((current) => ({ ...current, [candidate.code]: data }))
+                          if (payload.meta?.status === 'failed' || payload.meta?.status === 'unavailable') {
+                            setDarkMoneyErrors((current) => ({
+                              ...current,
+                              [candidate.code]: payload.meta?.error || '暗盘资金当前不可用',
+                            }))
+                          }
+                        } catch (error) {
+                          if (snapshotIdentityRef.current !== requestSnapshot) return
+                          setDarkMoneyErrors((current) => ({
+                            ...current,
+                            [candidate.code]: error instanceof Error ? error.message : '暗盘资金读取失败',
+                          }))
+                        } finally {
+                          if (
+                            snapshotIdentityRef.current === requestSnapshot &&
+                            darkMoneyAbortRef.current === controller
+                          ) {
+                            darkMoneyAbortRef.current = null
+                            setDarkMoneyPendingCode('')
+                          }
+                        }
+                      }}
+                    >
+                      {darkMoneyPendingCode === candidate.code ? '读取中' : '按需读暗盘'}
+                    </button>
+                    {darkMoneyByCode[candidate.code] && (
+                      <small className={(darkMoneyByCode[candidate.code].dark_money ?? 0) >= 0 ? 'positive' : 'negative'}>
+                        {darkMoneyByCode[candidate.code].available
+                          ? `${formatMoney(darkMoneyByCode[candidate.code].dark_money)} · ${formatTimeText(darkMoneyByCode[candidate.code].snapshot_at)}`
+                          : '本次没有可用暗盘资金'}
+                      </small>
+                    )}
+                    {darkMoneyErrors[candidate.code] && <small className="negative">{darkMoneyErrors[candidate.code]}</small>}
                   </td>
                   <td>
                     <strong>{formatNumber(mainlineValue * 100, 0)}</strong>
@@ -564,15 +718,12 @@ function CandidateTable({
                     )}
                   </td>
                   <td>
-                    <strong>{formatNumber((candidate.history_score ?? 0) * 100, 0)}</strong>
+                    <strong>{maxCommonDays} 天</strong>
+                    <small>{qualifiedEdges > 0 ? `合格边 ${qualifiedEdges} 条` : '暂无合格共同边'}</small>
                     <small>
                       {candidate.strongest_core_name
                         ? `核心 ${candidate.strongest_core_name} · 共同 ${candidate.strongest_overlap_days} 次`
                         : '仅题材关联，无直接共封'}
-                    </small>
-                    <small>
-                      {candidate.strongest_phi > 0 ? `φ ${formatNumber(candidate.strongest_phi, 2)}` : 'φ --'}
-                      {candidate.last_shared_date ? ` · 最近 ${candidate.last_shared_date}` : ''}
                     </small>
                   </td>
                   <td>
@@ -585,7 +736,7 @@ function CandidateTable({
                   </td>
                   <td className="today-core-candidate-risk">
                     <strong>{formatNumber(riskPenalty, 0)}</strong>
-                    <small>{riskDiscount > 0 ? `综合分折价 ${formatNumber(riskDiscount, 1)} 分` : '无风险折价'}</small>
+                    <small>{riskFlags.length > 0 ? '需人工复核' : '无风险提示'}</small>
                     <div className="today-core-risk-flags">
                       {riskFlags.length > 0 ? riskFlags.slice(0, 2).map((flag) => (
                         <span key={flag} title={flag}>{flag}</span>
@@ -609,18 +760,23 @@ function CandidateTable({
           </tbody>
         </table>
       </div>
-      {!network.live_candidate && (
+      {!network.live_candidate && !network.live_unavailable && (
         <div className="today-core-card-note warning">
-          当前未取得候选股实时行情：本表只是历史主线与历史特异性排序，不能视为盘中确认或“可买”。
+          当前未请求候选实时行情：名次完全由当日事件与本地历史决定；行情字段只是展示补充，不能视为盘中确认或“可买”。
+        </div>
+      )}
+      {!network.live_candidate && network.live_unavailable && (
+        <div className="today-core-card-note warning">
+          候选实时行情批量读取失败：名次保持本地结果，行情列保留缺失状态。
         </div>
       )}
       {network.live_candidate && network.live_unavailable && (
         <div className="today-core-card-note warning">
-          部分候选没有取到实时行情；这些行仅作历史观察，不参与“盘中已确认”的判断。
+          部分候选没有取到实时行情；名次不变，这些行的行情列显示缺失。
         </div>
       )}
       <div className="today-core-card-note">
-        实时行情按理论上界分批读取，只有证明未取数候选不能反超才停止；数据不完整会明确失败。行情不写入归档。没有直接共封记录的题材候选会保留“仅题材关联”标记；所有分数只用于排序，不是买卖建议。
+        行情只对最终候选读一次批量快照，失败或缺失只降级展示状态，不改变名次；暗盘资金不自动请求。没有直接共封记录的题材候选保留“仅题材关联”标记；所有分数只用于排序，不是买卖建议。
       </div>
     </section>
   )
@@ -643,14 +799,14 @@ function MainlineCandidateSections({
   return (
     <>
       <div className="today-core-card-note">
-        已把 {mainlineCount} 条主线的候选去重，统一按综合分排序；不再按主线重复列表。
+        已把 {mainlineCount} 条主线的候选去重，统一按跨方向组合分排序，不再按主线重复列表；每条主线自己的分组名次按该方向的 E 独立计算。
         {crossCount > 0 ? ` 其中 ${crossCount} 只同时命中至少两条主线。` : ''}
       </div>
       <CandidateTable
         network={network}
         onOpenStock={onOpenStock}
         title="统一候选结果"
-        description="所有实时主线的候选先去重，再按盘中承接、主线共振、历史特异性和关联覆盖统一排序；每只股票只出现一次。"
+        description="所有实时主线的候选先按方向证据与去重共同涨停日统一评分排序；每只股票只出现一次，行情不改变名次。"
       />
     </>
   )
@@ -779,7 +935,7 @@ export function TodayCorePanel({
             <p className="linkage-eyebrow">盘中实时 · 题材聚类</p>
             <h2 id="today-core-title"><Crown size={20} />今日涨停核心</h2>
             <p>
-              只分析点击时仍封住涨停的股票，优先用历史涨停简图分类标签聚类；没有有效历史标签的成员才用本地东财概念/行业关系兜底。所有主线候选先去重，最后只展示一张统一结果表。今日盘中快照不写入历史，也不进入历史分母。
+              只分析点击时仍封住涨停的股票，用当日事件和本地历史决定方向与名次：题材标签用累计分类归档，事件关系用回看窗口；行情只给最终候选补展示字段，取不到也不改变名次。今日盘中快照不写入历史，也不进入历史分母。
             </p>
           </div>
           <button ref={closeRef} type="button" className="linkage-quick-close" onClick={onClose} aria-label="关闭今日核心" title="关闭（Esc）">
@@ -887,14 +1043,27 @@ export function TodayCorePanel({
                   <small>自然日窗口 {network.coverage.from_date || '--'} ~ {network.history_as_of || '--'}</small>
                 </div>
                 <div>
+                  <span>累计标签窗口</span>
+                  <strong>
+                    {network.theme_coverage
+                      ? `${network.theme_coverage.first_date || '--'} ~ ${network.theme_coverage.as_of || '--'}`
+                      : network.history_as_of || '--'}
+                  </strong>
+                  <small>
+                    {network.theme_coverage
+                      ? `${network.theme_coverage.stock_count} 只股票曾有涨停归因；非全市场成员全集`
+                      : '历史曾归因窗口以最新可用为准'}
+                  </small>
+                </div>
+                <div>
                   <span>有效核心</span>
                   <strong>{cores.length} 只</strong>
                   <small>至少 1 条 ≥{network.min_overlap} 次关系</small>
                 </div>
                 <div>
                   <span>候选行情</span>
-                  <strong>{network.live_candidate ? (network.live_unavailable ? '部分确认' : '已盘中确认') : '仅历史观察'}</strong>
-                  <small>{network.live_candidate ? '按理论上界分批读取，不扫全市场' : '未取得候选实时行情'}</small>
+                  <strong>{quoteStatusLabel(network.quote_status, network.live_candidate, network.live_unavailable)}</strong>
+                  <small>只补最终候选展示字段，失败不改名次</small>
                 </div>
               </div>
 
@@ -902,15 +1071,15 @@ export function TodayCorePanel({
                 <div className="today-core-mainlines">
                   <span className="today-core-mainlines-label">
                     实时主线
-                    <MetricHint label="实时多主线" formula="至少 2 只当前封板成员共享有效题材标签；原始权重 × 时效 × 封板质量">
-                      个股优先使用同花顺涨停简图在历史日期中积累到个股上的分类标签；没有有效历史标签时，使用本地东财概念/行业关系兜底，并按名称映射到可识别的同花顺题材。不解析今日实时 reason。每条主线独立保留，至少 2 只当前封板成员共享同一标签才计入。时效 = `e^(-Δt/90) + (1-e^(-Δt/90)) × n/(n+5)`，Δt 是该主线当前封板成员最近一次封板距快照的交易分钟数，午休不计入；n 只统计当前仍封板且共享该题材的成员，不含未涨停或炸板股；回封会刷新时效。封板质量 = `封板 / (封板 + 0.5 × 炸板 + 1 × 跌停)`，炸板按半个封板损失、跌停按一个封板损失扣减。历史标签的最近出现日期不参与权重。主线可以交叉，候选也可以交叉。未分类、其他、原因不明或全组没有明确原因标签的分类不参与。
+                    <MetricHint label="实时多主线" formula="M = n/(n+3) × max(0,(n−e)/(n+e)) × n/(n+0.5×炸板+跌停) × 时效；e = S×m/U">
+                      强度在固定 0..1 区间内计算，不再除以本次最强主线，因此只有一条弱方向时不会自动变成满分。n 是该题材当前封板成员数；e 是按标签覆盖比例自然应有的封板数（U、m、S 来自同一可识别标签全集与同一截面，东财兜底方向用其自身的板块全集口径）；取不到全集时集中度分项显式标记为不完整。时效 = `e^(-Δt/90) + (1-e^(-Δt/90)) × n/(n+5)`，Δt 是最近一次封板/回封距快照的交易分钟数，午休不计入。封板质量 = `n / (n + 0.5×炸板 + 跌停)`。历史标签的最近出现日期不参与强度。主线可以交叉，候选也可以交叉。未分类、其他、原因不明的分类不参与。
                     </MetricHint>
                   </span>
                   {(network.theme_mainline ?? []).map((theme) => (
                     <span
                       key={theme.code}
                       className={`today-core-mainline${/CPO|通信|5G|光|数据中心/.test(theme.name) ? ' communication' : ''}`}
-                      title={`题材聚类 · 来源 ${(theme.sources ?? []).map((source) => source === 'ths' ? '同花顺' : source === 'eastmoney_industry' ? '东财行业' : '东财概念').join(' + ')} · 权重 ${formatNumber(theme.weight, 2)} · 时效 ${formatNumber(theme.freshness, 2)} · 封板质量 ${formatNumber(theme.seal_quality, 2)} · 最近封板 ${formatTimeText(theme.last_seal_at)}`}
+                      title={`题材聚类 · 来源 ${(theme.sources ?? []).map((source) => source === 'ths' ? '同花顺' : source === 'eastmoney_industry' ? '东财行业' : '东财概念').join(' + ')} · 强度 ${formatNumber(theme.weight, 2)} · 自然封板数 ${theme.expected_seal_count == null ? '不可评估' : formatNumber(theme.expected_seal_count, 2)} · 集中度 ${theme.concentration_available ? formatNumber(theme.concentration, 2) : '不可评估'} · 时效 ${formatNumber(theme.freshness, 2)} · 封板质量 ${formatNumber(theme.seal_quality, 2)} · 最近封板 ${formatTimeText(theme.last_seal_at)}`}
                     >
                       {theme.name}
                       <small>
@@ -935,7 +1104,7 @@ export function TodayCorePanel({
               <div className="today-core-caveat">
                 <Info size={14} />
                 <span>
-                  快照会随开板、回封而变化，刷新后成员和排名可能不同。历史题材优先使用 {network.history_as_of || '最近完整日'} 及更早的同花顺涨停简图分类归档；没有有效历史标签的封板股使用本地东财概念/行业关系兜底。今日实时封板与实时 reason 不参与题材命名；今日盘中快照不写入历史，也不进入历史分母。盘中行情按理论上界分批读取，只有证明未取数候选不能反超才停止；粗筛后只对少量候选请求一次暗盘资金，超时或部分失败会降级并标记，不阻塞结果。共现不代表因果、带动或未来收益。
+                  快照会随开板、回封而变化，刷新后成员和排名可能不同。排名完全由当日事件与本地历史证据决定：题材标签用截至前一完整分类归档日的累计数据（窗口见上），365 日窗口只约束事件关系；没有有效历史标签的封板股使用本地东财概念/行业关系兜底。今日实时封板与实时 reason 不参与题材命名；今日盘中快照不写入历史，也不进入历史分母。行情只给最终候选补展示，暗盘不自动请求。共现不代表因果、带动或未来收益。
                 </span>
               </div>
 

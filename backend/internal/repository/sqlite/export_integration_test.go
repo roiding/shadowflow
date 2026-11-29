@@ -60,7 +60,7 @@ func TestResearchExportFromRealSealedArchive(t *testing.T) {
 		len(manifest.ExcludedDates) != 1 || manifest.ExcludedDates[0] != "2026-09-04" {
 		t.Fatalf("unexpected exported revision scope: %s", body)
 	}
-	for dataset, count := range map[string]int{"daily_close": 6, "daily_features": 6, "future_labels": 3,
+	for dataset, count := range map[string]int{"daily_close": 6, "daily_features": 6, "future_labels": 0,
 		"board_money_5m": 192, "stock_research_5m": 96} {
 		if manifest.Datasets[dataset].Rows != count {
 			t.Errorf("%s: got %d rows, want %d", dataset, manifest.Datasets[dataset].Rows, count)

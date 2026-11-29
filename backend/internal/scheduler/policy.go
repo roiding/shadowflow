@@ -38,10 +38,17 @@ func policyFor(kind string) jobPolicy {
 		return jobPolicy{timeout: 10 * time.Minute, maxAttempts: 3, retryAfter: time.Minute}
 	case "stock-kline":
 		return jobPolicy{timeout: 90 * time.Minute, maxAttempts: 4, retryAfter: 5 * time.Minute}
+	case "weekly-kline":
+		return jobPolicy{timeout: 6 * time.Hour, maxAttempts: 3, retryAfter: 30 * time.Minute}
 	case "relations":
-		return jobPolicy{timeout: 45 * time.Minute, maxAttempts: 3, retryAfter: 5 * time.Minute}
+		// One persistent daily job retries throughout the day's closed-market
+		// windows. A 30-minute cooldown bounds even immediate failures below
+		// 48 attempts; success ends the job and checkpoints avoid full rescans.
+		return jobPolicy{timeout: 45 * time.Minute, maxAttempts: 48, retryAfter: 30 * time.Minute}
 	case "cleanup", "maintenance":
 		return jobPolicy{timeout: 2 * time.Minute, maxAttempts: 2, retryAfter: time.Minute}
+	case "storage-archive":
+		return jobPolicy{timeout: 90 * time.Minute, maxAttempts: 3, retryAfter: 10 * time.Minute}
 	case "startup-recovery":
 		return jobPolicy{timeout: 105 * time.Minute, maxAttempts: 1}
 	default:

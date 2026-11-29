@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,7 +74,6 @@ func TestFetchStockKlines5mReturnsCompletedStocksWithBatchError(testingT *testin
 			{TradeDate: "2026-08-14", SnapshotAt: closeAt, RankType: graymarket.RankStock, Market: 1, Code: "600001", OpenPrice: 10, HighPrice: 11, LowPrice: 9, ClosePrice: 10, PreviousClose: 10, Volume: 241, Turnover: 24100, TurnoverRate: 0.01, QuoteAvailable: true},
 		}}
 	client := NewClient("unused", server.Client(), 100).
-		WithStockTrendBaseURLs([]string{server.URL + "/api/qt/stock/trends2/get"}).
 		WithStockKlineBaseURL(server.URL + "/api/qt/stock/kline/get")
 	client.stockKlineRetryGap = 0
 	points, err := client.FetchStockKlines5m(context.Background(), snapshot)
@@ -90,169 +88,6 @@ func TestFetchStockKlines5mReturnsCompletedStocksWithBatchError(testingT *testin
 	}
 	if failedRequests.Load() < 4 {
 		testingT.Fatalf("failed stock should retry the kline endpoint, got %d requests", failedRequests.Load())
-	}
-}
-
-func TestStockKlineFromTrendURLAggregatesOneMinuteData(testingT *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(httpWriter http.ResponseWriter, httpRequest *http.Request) {
-		if strings.Contains(httpRequest.URL.Path, "/trends2/") {
-			rows := make([]string, 0, 241)
-			cumulativeVolume := 0
-			cumulativeTurnover := 0
-			for minute := 9*60 + 30; minute <= 11*60+30; minute++ {
-				if minute == 9*60+30 {
-					rows = append(rows, "2026-08-14 09:30,9.00,9.00,9.00,9.00,0,0.00,9.000,0,0.00,0,0.00")
-					continue
-				}
-				cumulativeVolume++
-				cumulativeTurnover += 250000
-				rows = append(rows, fmt.Sprintf("2026-08-14 %02d:%02d,10.00,10.00,10.00,10.00,1,250000.00,10.000,1,0.00,%d,%d.00", minute/60, minute%60, cumulativeVolume, cumulativeTurnover))
-			}
-			for minute := 13*60 + 1; minute <= 15*60; minute++ {
-				cumulativeVolume++
-				cumulativeTurnover += 250000
-				rows = append(rows, fmt.Sprintf("2026-08-14 %02d:%02d,10.00,10.00,10.00,10.00,1,250000.00,10.000,1,0.00,%d,%d.00", minute/60, minute%60, cumulativeVolume, cumulativeTurnover))
-			}
-			_ = json.NewEncoder(httpWriter).Encode(map[string]any{"rc": 0, "data": map[string]any{"trends": rows}})
-			return
-		}
-		_, _ = httpWriter.Write([]byte("{"))
-	}))
-	defer server.Close()
-	location := time.FixedZone("Asia/Shanghai", 8*60*60)
-	closeAt := time.Date(2026, 8, 14, 15, 0, 0, 0, location)
-	record := graymarket.RankRecord{TradeDate: "2026-08-14", SnapshotAt: closeAt, RankType: graymarket.RankStock,
-		Market: 1, Code: "600001", OpenPrice: 10, HighPrice: 10, LowPrice: 10, ClosePrice: 10, PreviousClose: 9,
-		Volume: 241, Turnover: 60000120, TurnoverRate: 0.0241, QuoteAvailable: true}
-	client := NewClient("unused", server.Client(), 100)
-	client.stockKlineRetryGap = 0
-	points, err := client.fetchStockKlineFromTrendURL(context.Background(), server.URL+"/api/qt/stock/trends2/get", "2026-08-14", record)
-	if err != nil {
-		testingT.Fatal(err)
-	}
-	if len(points) != 48 || points[0].SnapshotAt.Format("15:04") != "09:35" || points[47].SnapshotAt.Format("15:04") != "15:00" {
-		testingT.Fatalf("unexpected aggregated bars: count=%d first=%s last=%s", len(points), points[0].SnapshotAt, points[len(points)-1].SnapshotAt)
-	}
-	if points[0].Source != graymarket.KlineSourceTrend241 {
-		testingT.Fatalf("one-minute aggregation source was not recorded: %+v", points[0])
-	}
-	if points[0].OpenPrice != 10 || points[0].LowPrice != 10 || points[0].Volume != 5 || points[1].Volume != 5 || points[0].Turnover != 1250000 || math.Abs(points[0].TurnoverRate-0.0005) > 0.0000001 {
-		testingT.Fatalf("unexpected first aggregated bars: first=%+v second=%+v", points[0], points[1])
-	}
-	var totalTurnover int64
-	var totalVolume int64
-	for _, point := range points {
-		totalVolume += point.Volume
-		totalTurnover += point.Turnover
-	}
-	if totalVolume != 240 || totalTurnover != 60000000 {
-		testingT.Fatalf("minute totals were rewritten to the post-close daily totals: volume=%d turnover=%d", totalVolume, totalTurnover)
-	}
-}
-
-func TestStockKlineFromTrendURLUsesZeroVolumeOpeningAuctionPrice(testingT *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(httpWriter http.ResponseWriter, httpRequest *http.Request) {
-		if strings.Contains(httpRequest.URL.Path, "/trends2/") {
-			rows := make([]string, 0, 241)
-			cumulativeVolume := 0
-			cumulativeTurnover := 0
-			for minute := 9*60 + 30; minute <= 11*60+30; minute++ {
-				if minute == 9*60+30 {
-					rows = append(rows, "2026-08-21 09:30,12.63,12.63,12.63,12.63,0,63.00,12.630,0,0.00,0,63.00")
-					continue
-				}
-				volume := 1
-				openPrice, closePrice, highPrice, lowPrice := 12.70, 12.70, 12.70, 12.70
-				if minute == 9*60+31 {
-					volume = 7
-					openPrice, closePrice, highPrice, lowPrice = 12.84, 12.64, 12.84, 12.64
-				}
-				cumulativeVolume += volume
-				cumulativeTurnover += volume * 1270
-				rows = append(rows, fmt.Sprintf("2026-08-21 %02d:%02d,%.2f,%.2f,%.2f,%.2f,%d,%d.00,12.700,0,0.00,%d,%d.00",
-					minute/60, minute%60, openPrice, closePrice, highPrice, lowPrice, volume, volume*1270, cumulativeVolume, cumulativeTurnover))
-			}
-			for minute := 13*60 + 1; minute <= 15*60; minute++ {
-				cumulativeVolume++
-				cumulativeTurnover += 1270
-				rows = append(rows, fmt.Sprintf("2026-08-21 %02d:%02d,12.70,12.70,12.70,12.70,1,1270.00,12.700,0,0.00,%d,%d.00",
-					minute/60, minute%60, cumulativeVolume, cumulativeTurnover))
-			}
-			_ = json.NewEncoder(httpWriter).Encode(map[string]any{"rc": 0, "data": map[string]any{"trends": rows}})
-			return
-		}
-		_, _ = httpWriter.Write([]byte("{"))
-	}))
-	defer server.Close()
-	location := time.FixedZone("Asia/Shanghai", 8*60*60)
-	closeAt := time.Date(2026, 8, 21, 15, 0, 0, 0, location)
-	record := graymarket.RankRecord{TradeDate: "2026-08-21", SnapshotAt: closeAt, RankType: graymarket.RankStock,
-		Market: 0, Code: "920221", OpenPrice: 12.63, HighPrice: 12.84, LowPrice: 12.63, ClosePrice: 12.70, PreviousClose: 12.74,
-		Volume: 246, Turnover: 312420, TurnoverRate: 0.0085, QuoteAvailable: true}
-	client := NewClient("unused", server.Client(), 100)
-	client.stockKlineRetryGap = 0
-	points, err := client.fetchStockKlineFromTrendURL(context.Background(), server.URL+"/api/qt/stock/trends2/get", "2026-08-21", record)
-	if err != nil {
-		testingT.Fatal(err)
-	}
-	if len(points) != 48 || points[0].OpenPrice != 12.63 || points[0].HighPrice != 12.84 || points[0].LowPrice != 12.63 || points[0].Volume != 11 {
-		testingT.Fatalf("unexpected zero-volume opening-auction handling: count=%d first=%+v", len(points), points[0])
-	}
-}
-
-func TestStockKlineFromTrendURLUsesDailyCloseForZeroVolumeClosingAuction(testingT *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(httpWriter http.ResponseWriter, httpRequest *http.Request) {
-		if strings.Contains(httpRequest.URL.Path, "/trends2/") {
-			rows := make([]string, 0, 241)
-			cumulativeVolume := 0
-			cumulativeTurnover := 0
-			for minute := 9*60 + 30; minute <= 11*60+30; minute++ {
-				if minute == 9*60+30 {
-					cumulativeVolume++
-					cumulativeTurnover += 393
-					rows = append(rows, fmt.Sprintf("2026-08-14 09:30,3.93,3.93,3.93,3.93,1,393.00,3.930,1,0.00,%d,%d.00", cumulativeVolume, cumulativeTurnover))
-					continue
-				}
-				cumulativeVolume++
-				cumulativeTurnover += 100
-				rows = append(rows, fmt.Sprintf("2026-08-14 %02d:%02d,4.00,4.00,4.00,4.00,1,100.00,4.000,1,0.00,%d,%d.00", minute/60, minute%60, cumulativeVolume, cumulativeTurnover))
-			}
-			for minute := 13*60 + 1; minute <= 15*60; minute++ {
-				volume, turnover := 1, 100
-				if minute >= 14*60+57 {
-					volume, turnover = 0, 0
-				}
-				cumulativeVolume += volume
-				cumulativeTurnover += turnover
-				closePrice := 4.00
-				highPrice := 4.00
-				if minute == 13*60+55 {
-					highPrice = 4.01
-				}
-				if minute == 15*60 {
-					closePrice = 4.10
-				}
-				rows = append(rows, fmt.Sprintf("2026-08-14 %02d:%02d,4.00,%.2f,%.2f,4.00,%d,%d.00,4.000,1,0.00,%d,%d.00", minute/60, minute%60, closePrice, highPrice, volume, turnover, cumulativeVolume, cumulativeTurnover))
-			}
-			_ = json.NewEncoder(httpWriter).Encode(map[string]any{"rc": 0, "data": map[string]any{"trends": rows}})
-			return
-		}
-		_, _ = httpWriter.Write([]byte("{"))
-	}))
-	defer server.Close()
-	location := time.FixedZone("Asia/Shanghai", 8*60*60)
-	closeAt := time.Date(2026, 8, 14, 15, 0, 0, 0, location)
-	record := graymarket.RankRecord{TradeDate: "2026-08-14", SnapshotAt: closeAt, RankType: graymarket.RankStock,
-		Market: 1, Code: "600543", OpenPrice: 3.93, HighPrice: 4.10, LowPrice: 3.93, ClosePrice: 4.10, PreviousClose: 3.94,
-		Volume: 240, Turnover: 24000, TurnoverRate: 0.01, QuoteAvailable: true}
-	client := NewClient("unused", server.Client(), 100)
-	client.stockKlineRetryGap = 0
-	points, err := client.fetchStockKlineFromTrendURL(context.Background(), server.URL+"/api/qt/stock/trends2/get", "2026-08-14", record)
-	if err != nil {
-		testingT.Fatal(err)
-	}
-	if len(points) != 48 || points[47].ClosePrice != 4.10 || math.Abs(points[47].ChangeValue-0.10) > 0.0001 {
-		testingT.Fatalf("unexpected zero-volume closing-auction handling: count=%d last=%+v", len(points), points[len(points)-1])
 	}
 }
 
@@ -303,7 +138,6 @@ func TestFetchStockKlines5mRequestsDirectPush2HisParametersAndNeverRequestsTrend
 		},
 	}
 	client := NewClient("unused", server.Client(), 100).
-		WithStockTrendBaseURLs([]string{server.URL + "/api/qt/stock/trends2/get"}).
 		WithStockKlineBaseURL(server.URL + "/api/qt/stock/kline/get")
 	client.stockKlineRetryGap = 0
 	points, err := client.FetchStockKlines5m(context.Background(), snapshot)
@@ -360,7 +194,6 @@ func TestFetchStockKlines5mDoesNotFallBackToOneMinuteAggregation(testingT *testi
 		},
 	}
 	client := NewClient("unused", server.Client(), 100).
-		WithStockTrendBaseURLs([]string{server.URL + "/api/qt/stock/trends2/get"}).
 		WithStockKlineBaseURL(server.URL + "/api/qt/stock/kline/get")
 	client.stockKlineRetryGap = 0
 	points, err := client.FetchStockKlines5m(context.Background(), snapshot)
@@ -417,7 +250,6 @@ func TestFetchStockKlines5mIncrementalDirect(testingT *testing.T) {
 		Records:    records,
 	}
 	client := NewClient("unused", server.Client(), 100).
-		WithStockTrendBaseURLs([]string{server.URL + "/api/qt/stock/trends2/get"}).
 		WithStockKlineBaseURL(server.URL + "/api/qt/stock/kline/get")
 	client.stockKlineRetryGap = 0
 	var persistedBatches [][]graymarket.StockKlinePoint

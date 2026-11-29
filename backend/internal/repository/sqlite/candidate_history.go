@@ -7,7 +7,10 @@ import (
 	"github.com/roiding/shadowflow/internal/limitup"
 )
 
-// ReadCandidateHistoryMetrics returns each stock's own same-minute history.
+// ReadCandidateHistoryMetrics returns each stock's own cumulative history
+// through the requested minute. Money snapshots are already cumulative, while
+// K-line turnover and turnover rate describe individual five-minute intervals.
+// A sample is usable only when every preceding K-line interval is available.
 // It never compares one stock with another; the caller computes a percentile
 // within the returned slice for that code.
 func (s *Store) ReadCandidateHistoryMetrics(
@@ -65,7 +68,8 @@ ORDER BY trade_date DESC LIMIT ?`, asOf, minuteIndex, days)
 
 	datePlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(dates)), ",")
 	codePlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
-	args := make([]any, 0, len(dates)+1+len(unique))
+	args := make([]any, 0, len(dates)+6+len(unique))
+	args = append(args, minuteIndex, minuteIndex, minuteIndex)
 	for _, date := range dates {
 		args = append(args, date)
 	}
@@ -73,11 +77,15 @@ ORDER BY trade_date DESC LIMIT ?`, asOf, minuteIndex, days)
 	for _, code := range unique {
 		args = append(args, code)
 	}
-	rows, err := s.readDB().QueryContext(ctx, `SELECT code,turnover_rate_ppm,
-main_money_inflow,dark_money,turnover,money_available
+	args = append(args, minuteIndex+1, minuteIndex+1)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT code,sum(turnover_rate_ppm),
+max(CASE WHEN minute_index=? THEN main_money_inflow END),
+max(CASE WHEN minute_index=? THEN dark_money END),sum(turnover),
+max(CASE WHEN minute_index=? THEN money_available END)
 FROM stock_research_5m
-WHERE trade_date IN (`+datePlaceholders+`) AND minute_index=? AND code IN (`+codePlaceholders+`)
-  AND kline_available=1
+WHERE trade_date IN (`+datePlaceholders+`) AND minute_index<=? AND code IN (`+codePlaceholders+`)
+GROUP BY market,code,trade_date
+HAVING count(*)=? AND sum(CASE WHEN kline_available=1 THEN 1 ELSE 0 END)=?
 ORDER BY code,trade_date`, args...)
 	if err != nil {
 		return nil, err

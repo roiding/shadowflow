@@ -214,6 +214,88 @@ func TestRelationChangesOnBaselineDateAreReplayed(t *testing.T) {
 	}
 }
 
+func TestRelationSyncRunQueriesReportStatus(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	base := time.Date(2026, 11, 13, 7, 0, 0, 0, time.UTC)
+	for index, tradeDate := range []string{"2026-11-12", "2026-11-13"} {
+		startedAt := base.Add(time.Duration(index) * time.Hour)
+		run := repository.RelationSyncRun{RunID: fmt.Sprintf("run-%d", index), TradeDate: tradeDate,
+			Status: repository.RunRunning, StartedAt: startedAt}
+		if err := store.StartRelationSync(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		relations := []graymarket.StockBoardRelation{
+			testRelation("000001", "平安银行", "BK001", "银行", graymarket.BoardIndustry, 1),
+		}
+		relations[0].DetectedAt = startedAt
+		if err := store.StageRelations(ctx, run.RunID, relations); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyRelationScan(ctx, run.RunID, tradeDate, startedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failedAt := base.Add(3 * time.Hour)
+	failed := repository.RelationSyncRun{RunID: "run-failed", TradeDate: "2026-11-13", Status: repository.RunRunning, StartedAt: failedAt}
+	if err := store.StartRelationSync(ctx, failed); err != nil {
+		t.Fatal(err)
+	}
+	finishedAt := failedAt.Add(2 * time.Minute)
+	failed.Status = repository.RunFailed
+	failed.FinishedAt = &finishedAt
+	failed.ErrorCode = "upstream_error"
+	failed.ErrorMessage = "constituents unavailable"
+	if err := store.FailRelationSync(ctx, failed); err != nil {
+		t.Fatal(err)
+	}
+
+	lastRun, err := store.LastRelationSyncRun(ctx, "2026-11-13")
+	if err != nil || lastRun == nil || lastRun.RunID != "run-failed" || lastRun.Status != repository.RunFailed {
+		t.Fatalf("newest run was not returned: run=%+v err=%v", lastRun, err)
+	}
+	if lastRun.FinishedAt == nil || !lastRun.FinishedAt.Equal(finishedAt) {
+		t.Fatalf("finished_at was not round-tripped: %+v", lastRun.FinishedAt)
+	}
+	lastFailure, err := store.LastFailedRelationSyncRun(ctx, "2026-11-13")
+	if err != nil || lastFailure == nil || lastFailure.RunID != "run-failed" {
+		t.Fatalf("newest failure was not returned: run=%+v err=%v", lastFailure, err)
+	}
+	if noFailure, err := store.LastFailedRelationSyncRun(ctx, "2026-11-12"); err != nil || noFailure != nil {
+		t.Fatalf("dates before the failure must have no failure: run=%+v err=%v", noFailure, err)
+	}
+	lastRunForDate, err := store.LastRelationSyncRunForDate(ctx, "2026-11-13")
+	if err != nil || lastRunForDate == nil || lastRunForDate.RunID != "run-failed" {
+		t.Fatalf("direct latest run lookup failed: run=%+v err=%v", lastRunForDate, err)
+	}
+	lastFailureForDate, err := store.LastFailedRelationSyncRunForDate(ctx, "2026-11-13")
+	if err != nil || lastFailureForDate == nil || lastFailureForDate.RunID != "run-failed" {
+		t.Fatalf("direct latest failure lookup failed: run=%+v err=%v", lastFailureForDate, err)
+	}
+	lastSuccess, err := store.LastSuccessfulRelationSync(ctx, "2026-11-13")
+	if err != nil || lastSuccess == nil || lastSuccess.RunID != "run-1" {
+		t.Fatalf("newest success was not returned: run=%+v err=%v", lastSuccess, err)
+	}
+	earlierSuccess, err := store.LastSuccessfulRelationSync(ctx, "2026-11-12")
+	if err != nil || earlierSuccess == nil || earlierSuccess.RunID != "run-0" {
+		t.Fatalf("point-in-time success must not borrow a later run: run=%+v err=%v", earlierSuccess, err)
+	}
+	if empty, err := store.LastSuccessfulRelationSync(ctx, "2026-11-11"); err != nil || empty != nil {
+		t.Fatalf("dates before any success must return nil: run=%+v err=%v", empty, err)
+	}
+	recent, err := store.RecentRelationSyncRuns(ctx, "2026-11-13", 10)
+	if err != nil || len(recent) != 3 {
+		t.Fatalf("unexpected recent runs: runs=%+v err=%v", recent, err)
+	}
+	if recent[0].RunID != "run-failed" || recent[2].RunID != "run-0" {
+		t.Fatalf("recent runs are not newest first: %+v", recent)
+	}
+}
+
 func TestSameDayRelationRerunReplacesEarlierEvents(t *testing.T) {
 	store, err := Open(":memory:")
 	if err != nil {

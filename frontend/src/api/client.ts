@@ -1,8 +1,10 @@
 import { getToken, notifyUnauthorized } from '../auth'
 import type { components } from './schema'
 import { loadCompleteBoardClose } from './boardClose'
-import type { LimitUpAnalysis, LimitUpArchiveQuality, LimitUpOverview, LimitUpQuery, LimitUpTodayNetwork, LimitUpTodayQuery } from './limitup'
+import type { LimitUpAnalysis, LimitUpArchiveQuality, LimitUpOverview, LimitUpQuery, LimitUpTodayDarkMoney, LimitUpTodayDarkMoneyMeta, LimitUpTodayMeta, LimitUpTodayNetwork, LimitUpTodayQuery } from './limitup'
 import type { ThsFocusPayload } from './thsfocus'
+import { relationChangesParams } from './relations'
+import type { RelationChangesMeta, RelationChangeInfo, RelationSyncStatusPayload, RelationSyncStatusMeta } from './relations'
 import { limitUpQualityParams } from './limitup'
 import type { ApiEnvelope, ArchiveRevision, BoardQuoteMeta, BoardStockQuote, CollectionRun, DailyFeature, FutureReturnLabel, FocusResult, FocusScanRequest, PageMeta, QualityMeta, QualitySummary, RankRecord, RankType, StockResearchPoint, SystemStatus } from './types'
 
@@ -80,9 +82,16 @@ export const api = {
     for (const [key, value] of Object.entries(query)) {
       if (value !== undefined && value !== '') params.set(key, String(value))
     }
-    return request<LimitUpTodayNetwork>(`/api/v1/limit-up/today-network?${params}`, { signal }, TODAY_CORE_TIMEOUT_MS)
+    return request<LimitUpTodayNetwork, LimitUpTodayMeta>(`/api/v1/limit-up/today-network?${params}`, { signal }, TODAY_CORE_TIMEOUT_MS)
   },
+  limitUpTodayDarkMoney: (code: string, tradeDate: string, at: string, signal?: AbortSignal) =>
+    request<LimitUpTodayDarkMoney, LimitUpTodayDarkMoneyMeta>(
+      `/api/v1/limit-up/stocks/${encodeURIComponent(code)}/dark-money?${new URLSearchParams({ trade_date: tradeDate, at })}`,
+      { signal },
+    ),
   limitUpQuality: (date: string, scope?: string, signal?: AbortSignal) => request<LimitUpArchiveQuality>(`/api/v1/limit-up/quality?${limitUpQualityParams(date, scope)}`, { signal }),
+  relationSyncStatus: (asOf?: string, signal?: AbortSignal) => request<RelationSyncStatusPayload, RelationSyncStatusMeta>(`/api/v1/relations/status${asOf ? `?as_of=${encodeURIComponent(asOf)}` : ''}`, { signal }),
+  relationChanges: (date: string, signal?: AbortSignal) => request<RelationChangeInfo[], RelationChangesMeta>(`/api/v1/relations/changes?${relationChangesParams(date)}`, { signal }),
   latest: (type: Exclude<RankType, 'stock'>, signal?: AbortSignal) => request<RankRecord[], components['schemas']['LatestRankMeta']>(`/api/v1/ranks/latest?type=${type}`, { signal }),
   rankAt: (type: Exclude<RankType, 'stock'>, date: string, at: string, signal?: AbortSignal) =>
     request<RankRecord[]>(`/api/v1/ranks?type=${type}&trade_date=${date}&at=${at}`, { signal }),
@@ -111,20 +120,21 @@ export const api = {
     const params = new URLSearchParams({ trade_date: date })
     if (type) params.set('type', type)
     if (revisionId) params.set('revision_id', revisionId)
-    return request<DailyFeature[], { count: number; trade_date: string; rank_type?: RankType; feature_set: unknown }>(`/api/v1/research/features?${params}`)
+    return request<DailyFeature[], components['schemas']['DailyFeatureMeta']>(`/api/v1/research/features?${params}`)
   },
-  labels: (date: string, horizon?: number, type?: RankType, revisionId?: string, targetRevisionId?: string) => {
+  labels: (date: string, horizon?: number, type?: RankType, revisionId?: string, targetRevisionId?: string, includeUnqualified = false) => {
     const params = new URLSearchParams({ trade_date: date })
     if (horizon) params.set('horizon', String(horizon))
     if (type) params.set('type', type)
     if (revisionId) params.set('revision_id', revisionId)
     if (targetRevisionId) params.set('target_revision_id', targetRevisionId)
-    return request<FutureReturnLabel[], { count: number; trade_date: string; rank_type?: RankType; horizon: number }>(`/api/v1/research/labels?${params}`)
+    if (includeUnqualified) params.set('include_unqualified', 'true')
+    return request<FutureReturnLabel[], components['schemas']['FutureLabelMeta']>(`/api/v1/research/labels?${params}`)
   },
   stockResearch: (code: string, date: string, revisionId?: string) => {
     const params = new URLSearchParams({ trade_date: date })
     if (revisionId) params.set('revision_id', revisionId)
-    return request<StockResearchPoint[]>(`/api/v1/stocks/${encodeURIComponent(code)}/research-5m?${params}`)
+    return request<StockResearchPoint[], components['schemas']['StockResearchMeta']>(`/api/v1/stocks/${encodeURIComponent(code)}/research-5m?${params}`)
   },
   runs: (date: string, signal?: AbortSignal) => request<CollectionRun[]>(`/api/v1/collection-runs?trade_date=${date}&limit=120`, { signal }),
   status: (signal?: AbortSignal) => request<SystemStatus>('/api/v1/system/status', { signal }),

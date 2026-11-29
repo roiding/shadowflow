@@ -23,6 +23,7 @@ import (
 
 	"github.com/roiding/shadowflow/internal/graymarket"
 	"github.com/roiding/shadowflow/internal/repository"
+	"github.com/roiding/shadowflow/internal/tradingcalendar"
 )
 
 const timestampLayout = time.RFC3339Nano
@@ -82,6 +83,9 @@ type Store struct {
 	reader *sql.DB
 	cold   *sql.DB
 	lease  *os.File
+	// calendar feeds analytics; nil means date-derived features and labels
+	// stay unavailable. Managed through WithAnalyticsCalendar.
+	calendar *tradingcalendar.Calendar
 }
 
 func Open(path string) (*Store, error) {
@@ -149,6 +153,12 @@ func OpenWithReadConns(path string, readConns int) (*Store, error) {
 	}
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	if _, err := db.Exec(stockKlineQualitySchema); err != nil {
+		return nil, fmt.Errorf("migrate kline quality: %w", err)
+	}
+	if _, err := db.Exec(relationCheckpointSchema); err != nil {
+		return nil, fmt.Errorf("migrate relation checkpoints: %w", err)
 	}
 	if path != ":memory:" {
 		// The schema exec forces sqlite to create the file; the database stores
@@ -233,6 +243,12 @@ func OpenWithReadConns(path string, readConns int) (*Store, error) {
 	}
 	if err := migrateAnalytics(store); err != nil {
 		return nil, fmt.Errorf("migrate analytics: %w", err)
+	}
+	if err := migrateAnalyticsCalendarWindow(store); err != nil {
+		return nil, fmt.Errorf("migrate analytics calendar window: %w", err)
+	}
+	if err := migrateAnalyticsLabelSemantics(store); err != nil {
+		return nil, fmt.Errorf("migrate analytics label semantics: %w", err)
 	}
 	if err := recordSchemaMigration(store); err != nil {
 		return nil, fmt.Errorf("record schema migration: %w", err)
@@ -1082,6 +1098,17 @@ func (s *Store) SaveDailyClose(ctx context.Context, runID string, snapshot graym
 	records := snapshot.Records
 	if snapshot.RankType == graymarket.RankStock {
 		records = quoteAvailableRecords(snapshot.Records)
+		// A retry replaces the stock daily-close generation. Without this
+		// delete, a shorter retry would leave stale identities that no longer
+		// belong to the current money-curve request universe.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rank_snapshot
+WHERE trade_date=? AND snapshot_kind='daily_close' AND rank_type='stock'`, snapshot.TradeDate); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM raw_response
+WHERE date(snapshot_at,'+8 hours')=? AND snapshot_kind='daily_close' AND rank_type='stock'`, snapshot.TradeDate); err != nil {
+			return err
+		}
 	}
 	if len(records) == 0 {
 		return fmt.Errorf("daily close snapshot has no eligible records for %s", snapshot.RankType)
@@ -1093,6 +1120,13 @@ func (s *Store) SaveDailyClose(ctx context.Context, runID string, snapshot graym
 		if err := insertRawPage(ctx, tx, runID, snapshot.SnapshotAt, graymarket.SnapshotDailyClose, snapshot.RankType, page); err != nil {
 			return err
 		}
+	}
+	// A daily quote refresh changes the raw data behind any existing seal.
+	// Invalidate that generation in the same transaction; readers can then
+	// reject a stale seal without hashing every minute of the whole market.
+	if _, err := tx.ExecContext(ctx, `UPDATE daily_archive_manifest SET updated_at=? WHERE trade_date=?`,
+		formatTimestamp(time.Now()), snapshot.TradeDate); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1485,14 +1519,21 @@ func (s *Store) SaveStockKlines(ctx context.Context, runID string, points []gray
 		code   string
 	}
 	pointIndexes := make(map[stockKey]map[int]struct{})
+	qualityPoints := make(map[stockKey][]graymarket.StockKlinePoint)
 	sources := make(map[stockKey]string)
 	fetchedAt := make(map[stockKey]time.Time)
 	for _, point := range points {
 		minuteIndex, ok := researchMinuteIndex(point.SnapshotAt)
-		if !ok || point.TradeDate != tradeDate || point.Code == "" {
+		if !ok || point.TradeDate != tradeDate || point.SnapshotAt.Format("2006-01-02") != tradeDate ||
+			point.SnapshotAt.Second() != 0 || point.SnapshotAt.Nanosecond() != 0 || point.Code == "" {
 			return fmt.Errorf("invalid stock kline point %s %s", point.Code, point.SnapshotAt)
 		}
+		if point.Source != "" && point.Source != graymarket.KlineSourceFiveMinute && point.Source != graymarket.KlineSourceFiveMinuteBackfill &&
+			point.Source != graymarket.KlineSourceTHSFiveMinute {
+			return fmt.Errorf("stock %s kline source %q is not native five-minute data", point.Code, point.Source)
+		}
 		key := stockKey{market: point.Market, code: point.Code}
+		qualityPoints[key] = append(qualityPoints[key], point)
 		if pointIndexes[key] == nil {
 			pointIndexes[key] = make(map[int]struct{}, 48)
 		}
@@ -1559,14 +1600,21 @@ turnover_rate_ppm=excluded.turnover_rate_ppm,kline_available=1`,
 		if at.IsZero() {
 			at = now
 		}
+		parserVersion := qualityPoints[key][0].ParserVersion
+		if parserVersion == "" {
+			parserVersion = archiveParserVersion
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO stock_kline_source
 (trade_date,market,code,source,point_count,parser_version,fetched_at,run_id)
 VALUES (?,?,?,?,?,?,?,?)
 ON CONFLICT(trade_date,market,code) DO UPDATE SET source=excluded.source,
 point_count=excluded.point_count,parser_version=excluded.parser_version,
 fetched_at=excluded.fetched_at,run_id=excluded.run_id`,
-			tradeDate, key.market, key.code, sources[key], len(indexes), archiveParserVersion,
+			tradeDate, key.market, key.code, sources[key], len(indexes), parserVersion,
 			formatTimestamp(at), runID); err != nil {
+			return err
+		}
+		if err := saveKlineQuality(ctx, tx, tradeDate, key.market, key.code, qualityPoints[key], at); err != nil {
 			return err
 		}
 	}
@@ -1762,6 +1810,9 @@ WHERE trade_date=? AND rank_type=? AND strftime('%H:%M', snapshot_at, '+8 hours'
 			return nil, fmt.Errorf("cleanup compacted intraday data: %w", err)
 		}
 	}
+	if err := refreshArchiveManifest(ctx, tx, tradeDate); err != nil {
+		return nil, fmt.Errorf("refresh compacted archive manifest: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -1788,10 +1839,7 @@ func (s *Store) CleanupIntraday(ctx context.Context, tradeDate string) error {
 
 // boardArchiveCompleteSQL returns a predicate mirroring HasBoardArchive's
 // completion criteria for one rank type, correlated on date_value: every
-// daily-close board must have exactly 48 distinct five-minute points. Keep it
-// in sync with HasBoardArchive (query.go); CleanupArchivedIntraday must never
-// be more permissive than the archive check, or intraday work data could be
-// deleted while the long-term archive is still incomplete.
+// daily-close board must have exactly 48 distinct five-minute points.
 func boardArchiveCompleteSQL(rankType string) string {
 	return `(SELECT count(*) FROM rank_snapshot close_check WHERE close_check.trade_date=date_value
 	AND close_check.snapshot_kind='daily_close' AND close_check.rank_type='` + rankType + `')>0
@@ -1809,45 +1857,56 @@ func boardArchiveCompleteSQL(rankType string) string {
 }
 
 func (s *Store) CleanupArchivedIntraday(ctx context.Context, beforeDate string) error {
-	if s.cold != nil {
-		// The offline archiver owns copy/verify/delete retention. The former
-		// completeness cleanup would discard minute detail without copying it.
-		return nil
+	if parsed, err := time.Parse("2006-01-02", beforeDate); err != nil || parsed.Format("2006-01-02") != beforeDate {
+		return fmt.Errorf("invalid intraday cleanup date %q", beforeDate)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	// Retention floor: a day whose long-term archive never completed keeps
-	// its intraday work rows for 90 days of repair attempts; beyond that the
-	// upstream sources have long expired and the rows only grow the database.
-	if parsed, parseErr := time.Parse("2006-01-02", beforeDate); parseErr == nil {
-		floor := parsed.AddDate(0, 0, -90).Format("2006-01-02")
-		if _, err := tx.ExecContext(ctx, `DELETE FROM rank_intraday_work WHERE trade_date<?`, floor); err != nil {
+	// Board minute work is independently disposable once that board type's
+	// actual 48-slot funds and close archive is complete. A stock K-line gap
+	// or the other board type cannot hold it indefinitely. Cold duplicates
+	// are pruned by the offline maintenance tool under the storage lock.
+	for _, rankType := range []string{"industry", "concept"} {
+		complete := `quality.trade_date<? AND quality.rank_type=?
+		AND quality.expected_research=48 AND quality.collected_research=48
+		AND quality.expected_daily_close=1 AND quality.collected_daily_close=1
+		AND quality.missing_research_json='[]' AND quality.missing_daily_close_json='[]'
+		AND ` + strings.ReplaceAll(boardArchiveCompleteSQL(rankType), "date_value", "quality.trade_date")
+		// Evaluate archive completeness once per date, rather than repeating
+		// full board checks for every retained one-minute row.
+		rows, err := tx.QueryContext(ctx, `SELECT quality.trade_date FROM research_quality quality WHERE `+complete+
+			` ORDER BY quality.trade_date`, beforeDate, rankType)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM raw_response WHERE snapshot_kind='research_5m' AND date(snapshot_at)<?`, floor); err != nil {
+		var dates []string
+		for rows.Next() {
+			var day string
+			if err := rows.Scan(&day); err != nil {
+				rows.Close()
+				return err
+			}
+			dates = append(dates, day)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
 			return err
 		}
-	}
-	complete := `date_value<?
-AND (SELECT count(*) FROM research_quality quality WHERE quality.trade_date=date_value
-AND quality.collected_research=quality.expected_research
-AND quality.collected_daily_close=quality.expected_daily_close)=2
-	AND ` + boardArchiveCompleteSQL("industry") + `
-	AND ` + boardArchiveCompleteSQL("concept") + `
-	AND EXISTS (SELECT 1 FROM stock_archive_quality stock WHERE stock.trade_date=date_value
-	AND stock.money_rows=stock.expected_kline_stocks*stock.expected_points
-	AND stock.kline_rows=stock.expected_kline_stocks*stock.expected_points
-	AND stock.daily_close_rows=stock.expected_stocks
-	AND stock.daily_kline_rows=stock.expected_kline_stocks)`
-	if _, err := tx.ExecContext(ctx, `DELETE FROM rank_intraday_work AS work WHERE `+strings.ReplaceAll(complete, "date_value", "work.trade_date"), beforeDate); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM raw_response AS raw WHERE snapshot_kind='research_5m' AND `+
-		strings.ReplaceAll(complete, "date_value", "date(raw.snapshot_at,'+8 hours')"), beforeDate); err != nil {
-		return err
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, day := range dates {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM rank_intraday_work WHERE trade_date=? AND rank_type=?`, day, rankType); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM raw_response WHERE snapshot_kind='research_5m' AND rank_type=?
+			AND date(snapshot_at,'+8 hours')=?`, rankType, day); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }

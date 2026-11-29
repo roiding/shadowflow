@@ -92,7 +92,7 @@ func TestAddBoardThemeFallbacksMapsEastmoneyConceptToTHSCluster(t *testing.T) {
 		{Code: "000001", CoreScore: 50},
 		{Code: "000002", CoreScore: 50},
 		{Code: "688498", CoreScore: 50},
-	}, result, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil)
+	}, result, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil, ThemeUniverse{})
 	if len(mainline) == 0 || mainline[0].Code != cpo.Code || mainline[0].MemberCount != 3 {
 		t.Fatalf("fallback stock did not join the historical cluster: %+v", mainline)
 	}
@@ -100,6 +100,28 @@ func TestAddBoardThemeFallbacksMapsEastmoneyConceptToTHSCluster(t *testing.T) {
 		mainline[0].Sources[0] != ThemeSourceEastmoneyConcept ||
 		mainline[0].Sources[1] != ThemeSourceTHS {
 		t.Fatalf("mixed-source cluster was not disclosed: %+v", mainline[0])
+	}
+}
+
+func TestBoardEligibleStockCodesUsesAllSealedMembers(t *testing.T) {
+	relations := []BoardMembership{
+		{StockCode: "000001", BoardCode: "BK1", BoardName: "机器人", BoardType: "concept", SourceOrder: 101},
+		{StockCode: "000002", BoardCode: "BK1", BoardName: "机器人", BoardType: "concept", SourceOrder: 101},
+		{StockCode: "000003", BoardCode: "BK2", BoardName: "汽车", BoardType: "concept", SourceOrder: 102},
+		{StockCode: "000004", BoardCode: "BK3", BoardName: "银行", BoardType: "industry", SourceOrder: 1},
+		{StockCode: "000005", BoardCode: "BK4", BoardName: "融资融券", BoardType: "concept", SourceOrder: 102},
+	}
+	eligible := BoardEligibleStockCodes(
+		[]string{"000001", "000002", "000003", "000004", "000005"},
+		relations,
+		map[string]int{
+			"em:concept:BK1": 2, "em:concept:BK2": 3,
+			"em:concept:BK4": 10, "em:industry:BK3": 10,
+		},
+		100,
+	)
+	if len(eligible) != 4 {
+		t.Fatalf("S must count every sealed stock with usable board eligibility, including other themes: %+v", eligible)
 	}
 }
 

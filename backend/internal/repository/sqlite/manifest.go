@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	archiveParserVersion     = "shadowflow-archive-v1"
+	archiveParserVersion     = "shadowflow-archive-v2"
 	darkTradeContract        = "darktrade:version=101,cver=100,sortflag=6,desc=1"
 	darkTradeTickContract    = "darktradetick:version=100,cver=11.2.6,points=48"
 	stockKlineContract       = "stock-kline:klt=5,fqt=0|ths:single_kline,min_5,actual"
@@ -215,12 +215,12 @@ FROM stock_kline_source WHERE trade_date=? GROUP BY source ORDER BY source`, tra
 	} else {
 		validateCount("stock daily close rows", manifest.StockCloseRows, manifest.ExpectedStockRows)
 		validateCount("stock money rows", manifest.StockMoneyRows, expectedStockKlineStocks*48)
-		validateCount("stock daily kline rows", manifest.StockDailyKlineRows, expectedStockKlineStocks)
-		validateCount("stock five-minute kline rows", manifest.StockKlineRows, manifest.ExpectedStockKlineRows)
 	}
-	if sourcePoints != manifest.StockKlineRows {
-		validateCount("stock kline provenance rows", sourcePoints, manifest.StockKlineRows)
-	}
+	// Daily funding archives are sealed independently from the weekly kline
+	// archive. Keep kline counts and provenance in the manifest for inspection,
+	// but never make a funding day incomplete because its prices arrive later
+	// in the weekly batch.
+	_ = sourcePoints
 	sort.Strings(manifest.ValidationErrors)
 	if len(manifest.ValidationErrors) == 0 {
 		manifest.Status = archiveManifestCompleted

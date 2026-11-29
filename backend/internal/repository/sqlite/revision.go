@@ -57,17 +57,17 @@ FROM daily_archive_manifest WHERE trade_date=?`, tradeDate))
 	}
 	revisionNo := 1
 	var current repository.ArchiveRevision
+	needsInsert := true
 	if previous.Valid {
-		revisionID = previous.String
 		var found bool
-		current, found, err = archiveRevisionByID(ctx, tx, revisionID)
+		current, found, err = archiveRevisionByID(ctx, tx, previous.String)
 		if err != nil {
 			return repository.ArchiveRevision{}, err
 		}
 		if !found {
 			return repository.ArchiveRevision{}, fmt.Errorf("current archive revision %s is missing", revisionID)
 		}
-		revisionNo = current.RevisionNo
+		revisionNo = current.RevisionNo + 1
 	}
 
 	contentSHA256, err := hashArchiveData(ctx, tx, tradeDate)
@@ -83,6 +83,23 @@ FROM daily_archive_manifest WHERE trade_date=?`, tradeDate))
 	// K-line completion and sealing are separate commits. Retrying a seal is
 	// necessary after interruption, but unchanged archives need no new analytics.
 	if current.RevisionID != "" && current.ContentSHA256 == contentSHA256 {
+		var refreshed bool
+		current, refreshed, err = archiveRevisionByID(ctx, tx, current.RevisionID)
+		if err != nil {
+			return repository.ArchiveRevision{}, err
+		}
+		if !refreshed {
+			return repository.ArchiveRevision{}, fmt.Errorf("current archive revision %s is missing", revisionID)
+		}
+		needsInsert = false
+		revisionID = current.RevisionID
+		revisionNo = current.RevisionNo
+		manifest.CurrentRevisionID = current.RevisionID
+		manifest.RevisionNo = current.RevisionNo
+		manifestJSON, err = json.Marshal(manifest)
+		if err != nil {
+			return repository.ArchiveRevision{}, err
+		}
 		var ready int
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM daily_feature_set WHERE revision_id=? AND feature_version=?)`, current.RevisionID, dailyFeatureVersion).Scan(&ready); err != nil {
 			return repository.ArchiveRevision{}, err
@@ -95,16 +112,65 @@ FROM daily_archive_manifest WHERE trade_date=?`, tradeDate))
 			}
 			return current, tx.Commit()
 		}
+		// Same content but a previous build never completed: rebuild in place
+		// for this revision without creating a new version.
+		needsInsert = false
+		revisionID = current.RevisionID
+	}
+	if needsInsert && current.RevisionID != "" {
+		// Content changed, so the old revision must survive untouched: raw
+		// tables are keyed by trade date and mutable, and the content hash on
+		// the revision row is the only claim of what the revision contained.
+		// Rewriting it in place silently invalidated every label and feature
+		// that referenced it.
+		if revisionID == current.RevisionID {
+			revisionID = fmt.Sprintf("%s-r%03d", current.RevisionID, revisionNo)
+		}
+		manifest.CurrentRevisionID = revisionID
+		manifest.RevisionNo = revisionNo
+		manifestJSON, err = json.Marshal(manifest)
+		if err != nil {
+			return repository.ArchiveRevision{}, err
+		}
+		existing, found, err := archiveRevisionByID(ctx, tx, revisionID)
+		if err != nil {
+			return repository.ArchiveRevision{}, err
+		}
+		if found {
+			if existing.ContentSHA256 != contentSHA256 {
+				return repository.ArchiveRevision{}, fmt.Errorf("revision %s already exists with different content", revisionID)
+			}
+			// Identical content under the derived or requested id is the same
+			// revision: keep its identity and creation time, refresh the
+			// manifest, and rebuild analytics below if they are missing.
+			needsInsert = false
+			revisionID = existing.RevisionID
+			revisionNo = existing.RevisionNo
+			current = existing
+			manifest.CurrentRevisionID = revisionID
+			manifest.RevisionNo = revisionNo
+			manifestJSON, err = json.Marshal(manifest)
+			if err != nil {
+				return repository.ArchiveRevision{}, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE daily_archive_revision SET manifest_json=? WHERE revision_id=?`, string(manifestJSON), revisionID); err != nil {
+				return repository.ArchiveRevision{}, err
+			}
+		}
 	}
 	createdAt := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO daily_archive_revision
+	if needsInsert {
+		var previousRevisionID any
+		if current.RevisionID != "" {
+			previousRevisionID = current.RevisionID
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO daily_archive_revision
 (revision_id,trade_date,revision_no,previous_revision_id,content_sha256,manifest_json,created_at)
-VALUES (?,?,?,?,?,?,?)
-ON CONFLICT(revision_id) DO UPDATE SET
-content_sha256=excluded.content_sha256,manifest_json=excluded.manifest_json,created_at=excluded.created_at`,
-		revisionID, tradeDate, revisionNo, nil, contentSHA256,
-		string(manifestJSON), formatTimestamp(createdAt)); err != nil {
-		return repository.ArchiveRevision{}, err
+VALUES (?,?,?,?,?,?,?)`,
+			revisionID, tradeDate, revisionNo, previousRevisionID, contentSHA256,
+			string(manifestJSON), formatTimestamp(createdAt)); err != nil {
+			return repository.ArchiveRevision{}, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO daily_archive_current(trade_date,revision_id,updated_at)
 VALUES (?,?,?) ON CONFLICT(trade_date) DO UPDATE SET
@@ -112,7 +178,10 @@ revision_id=excluded.revision_id,updated_at=excluded.updated_at`,
 		tradeDate, revisionID, formatTimestamp(createdAt)); err != nil {
 		return repository.ArchiveRevision{}, err
 	}
-	if err := buildAnalyticsForRevision(ctx, tx, revisionID, tradeDate); err != nil {
+	// A missing or expired calendar leaves the date-derived features and
+	// labels unavailable; it must not block archiving the raw data.
+	calendar, _ := s.analyticsCalendar()
+	if err := buildAnalyticsForRevision(ctx, tx, calendar, revisionID, tradeDate); err != nil {
 		return repository.ArchiveRevision{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -121,6 +190,13 @@ revision_id=excluded.revision_id,updated_at=excluded.updated_at`,
 	result := repository.ArchiveRevision{
 		RevisionID: revisionID, TradeDate: tradeDate, RevisionNo: revisionNo,
 		ContentSHA256: contentSHA256, CreatedAt: createdAt,
+	}
+	if !needsInsert {
+		result.ContentSHA256 = current.ContentSHA256
+		result.CreatedAt = current.CreatedAt
+		result.PreviousRevision = current.PreviousRevision
+	} else if current.RevisionID != "" {
+		result.PreviousRevision = current.RevisionID
 	}
 	return result, nil
 }
@@ -171,21 +247,83 @@ FROM daily_archive_revision WHERE revision_id=?`, revisionID).
 }
 
 func archiveTradeDateByRevision(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, revisionID string) (string, error) {
 	var tradeDate string
-	if err := queryer.QueryRowContext(ctx, `SELECT trade_date FROM daily_archive_revision WHERE revision_id=?`, revisionID).Scan(&tradeDate); err != nil {
+	// Raw research tables are keyed by trade date and mutable: a superseded
+	// revision has no replayable data behind it, so resolving it to a date
+	// would silently serve newer content under the old revision's identity.
+	if err := queryer.QueryRowContext(ctx, `SELECT revision.trade_date FROM daily_archive_revision AS revision
+WHERE revision.revision_id=?`, revisionID).Scan(&tradeDate); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// A user-supplied unknown revision id is a 404, not an internal
-			// error worth an ERROR log line per request.
 			return "", fmt.Errorf("%w: revision %s", repository.ErrNotFound, revisionID)
 		}
 		return "", err
 	}
+	var manifestJSON string
+	if err := queryer.QueryRowContext(ctx, `SELECT revision.manifest_json
+FROM daily_archive_revision AS revision
+JOIN daily_archive_current AS current ON current.revision_id=revision.revision_id
+WHERE revision.revision_id=?`, revisionID).Scan(&manifestJSON); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: revision %s is superseded", repository.ErrRevisionUnavailable, revisionID)
+		}
+		return "", err
+	}
+	var status, liveUpdatedAt string
+	if err := queryer.QueryRowContext(ctx, `SELECT status,updated_at
+FROM daily_archive_manifest WHERE trade_date=?`, tradeDate).
+		Scan(&status, &liveUpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: revision %s has no sealed manifest", repository.ErrRevisionUnavailable, revisionID)
+		}
+		return "", err
+	}
+	if status != archiveManifestCompleted {
+		return "", fmt.Errorf("%w: revision %s manifest is incomplete", repository.ErrRevisionUnavailable, revisionID)
+	}
+	var sealed repository.DailyArchiveManifest
+	if err := json.Unmarshal([]byte(manifestJSON), &sealed); err != nil {
+		return "", fmt.Errorf("decode revision %s manifest: %w", revisionID, err)
+	}
+	if sealed.UpdatedAt == nil || formatTimestamp(*sealed.UpdatedAt) != liveUpdatedAt {
+		return "", fmt.Errorf("%w: revision %s raw content changed after sealing",
+			repository.ErrRevisionUnavailable, revisionID)
+	}
 	return tradeDate, nil
 }
 
+func verifyArchiveRevisionContent(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, revisionID, tradeDate string) error {
+	var sealedHash string
+	if err := queryer.QueryRowContext(ctx, `SELECT content_sha256
+FROM daily_archive_revision WHERE revision_id=?`, revisionID).Scan(&sealedHash); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: revision %s", repository.ErrNotFound, revisionID)
+		}
+		return err
+	}
+	currentHash, err := hashArchiveDataWith(ctx, queryer, tradeDate)
+	if err != nil {
+		return err
+	}
+	if currentHash != sealedHash {
+		return fmt.Errorf("%w: revision %s raw content is dirty",
+			repository.ErrRevisionUnavailable, revisionID)
+	}
+	return nil
+}
+
 func hashArchiveData(ctx context.Context, tx *sql.Tx, tradeDate string) (string, error) {
+	return hashArchiveDataWith(ctx, tx, tradeDate)
+}
+
+func hashArchiveDataWith(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, tradeDate string) (string, error) {
 	digest := sha256.New()
 	queries := []struct {
 		name  string
@@ -206,20 +344,28 @@ volume,turnover,amplitude_ppm,change_pct_ppm,change_value_e4,turnover_rate_ppm,k
 FROM stock_research_5m WHERE trade_date=? ORDER BY market,code,minute_index`},
 		{"stock_kline_source", `SELECT trade_date,market,code,source,point_count,parser_version
 FROM stock_kline_source WHERE trade_date=? ORDER BY market,code`},
+		// Kline quality evidence participates in the content hash (except
+		// the observation timestamp): a re-validated archive is a different
+		// archive for revision purposes, and superseding it must mint a new
+		// revision instead of quietly keeping the old content hash.
+		{"stock_kline_quality", `SELECT market,code,parser_version,validation_status,
+source_volume_shares_json,corrections_json FROM stock_kline_quality WHERE trade_date=? ORDER BY market,code`},
 		{"raw_response", `SELECT snapshot_at,snapshot_kind,rank_type,page,content_encoding,
 compression,body FROM raw_response WHERE date(snapshot_at,'+8 hours')=? AND snapshot_kind='daily_close'
 ORDER BY snapshot_kind,snapshot_at,rank_type,page`},
 	}
 	for _, item := range queries {
-		if err := hashRows(ctx, tx, digest, item.name, item.query, tradeDate); err != nil {
+		if err := hashRows(ctx, queryer, digest, item.name, item.query, tradeDate); err != nil {
 			return "", err
 		}
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
-func hashRows(ctx context.Context, tx *sql.Tx, digest hash.Hash, name, query string, args ...any) error {
-	rows, err := tx.QueryContext(ctx, query, args...)
+func hashRows(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, digest hash.Hash, name, query string, args ...any) error {
+	rows, err := queryer.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

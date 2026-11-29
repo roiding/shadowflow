@@ -1,6 +1,7 @@
 package limitup
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -62,7 +63,7 @@ func TestComputeThemeMainlineExcludesUnclassifiedBuckets(t *testing.T) {
 	mainline := ComputeThemeMainline([]TodayMember{
 		{Code: "000001", CoreScore: 50},
 		{Code: "000002", CoreScore: 40},
-	}, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil)
+	}, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil, ThemeUniverse{})
 	if len(mainline) != 1 || mainline[0].Code != "885517" || mainline[0].MemberCount != 2 {
 		t.Fatalf("unclassified bucket leaked into mainline: %+v", mainline)
 	}
@@ -72,20 +73,22 @@ func TestThemeMatchScoreIgnoresUnclassifiedTags(t *testing.T) {
 	if isUnclassifiedThemeName("其他电子") {
 		t.Fatal("a real theme containing 其他 must not be filtered")
 	}
-	score, tags := themeMatchScore([]ThemeTag{
+	fits := candidateThemeFits([]ThemeTag{
 		{Code: "000000", Name: "其他概念", Occurrences: 5},
 		{Code: "885517", Name: "机器人概念", Occurrences: 2},
 	}, []ThemeCluster{{Code: "885517", Name: "机器人概念", Weight: 0.8}})
-	if math.Abs(score-0.4) > 1e-9 || len(tags) != 1 || tags[0].Code != "885517" {
-		t.Fatalf("unexpected theme match: score=%v tags=%+v", score, tags)
+	if len(fits) != 1 || fits[0].Tag.Code != "885517" ||
+		math.Abs(fits[0].Fit-0.8) > 1e-9 {
+		t.Fatalf("unclassified tag must not join the direction, fit must equal M: %+v", fits)
 	}
 }
 
-func TestThemeMatchScoreUsesAllMatchingMainlinesWithDiminishingReturns(t *testing.T) {
+func TestCandidateThemeFitsCarryDirectionStrengthWithoutLabelFrequency(t *testing.T) {
 	tags := []ThemeTag{
 		{Code: "885517", Name: "机器人概念", Occurrences: 4},
 		{Code: "885431", Name: "新能源汽车", Occurrences: 4},
 		{Code: "885806", Name: "华为概念", Occurrences: 4},
+		{Code: "885806", Name: "华为概念", Occurrences: 40},
 	}
 	mainline := []ThemeCluster{
 		{Code: "885517", Name: "机器人概念", Weight: 1},
@@ -94,19 +97,160 @@ func TestThemeMatchScoreUsesAllMatchingMainlinesWithDiminishingReturns(t *testin
 	}
 	fits := candidateThemeFits(tags, mainline)
 	if len(fits) != 3 {
-		t.Fatalf("all matching mainlines must be retained: %+v", fits)
+		t.Fatalf("all matching mainlines must be retained, duplicates deduped: %+v", fits)
 	}
-	expected := 1.0
 	for _, fit := range fits {
-		expected *= 1 - fit.Fit
+		if math.Abs(fit.Fit-fit.Cluster.Weight) > 1e-9 {
+			t.Fatalf("fit must be the direction strength, not scaled by label frequency: %+v", fit)
+		}
 	}
-	expected = 1 - expected
-	score, matched := themeMatchScore(tags, mainline)
-	if math.Abs(score-expected) > 1e-9 || len(matched) != 3 {
-		t.Fatalf("unexpected multi-mainline resonance: score=%v expected=%v tags=%+v", score, expected, matched)
+}
+
+func TestThemeMainlineKeepsFixedRangeWithoutNormalisation(t *testing.T) {
+	lastSeal := time.Date(2026, 11, 11, 13, 30, 0, 0, Shanghai())
+	asOf := time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai())
+	tag := ThemeTag{Code: "885517", Name: "机器人概念", Occurrences: 4, RecentOccurrences: 2}
+	other := ThemeTag{Code: "885999", Name: "其他方向", Occurrences: 2}
+	profiles := map[string]ThemeStockProfile{
+		"000001": {Code: "000001", Tags: []ThemeTag{tag}},
+		"000002": {Code: "000002", Tags: []ThemeTag{tag}},
 	}
-	if score <= fits[0].Fit {
-		t.Fatalf("additional mainline matches must add resonance: score=%v best=%v", score, fits[0].Fit)
+	// Eight additional labeled stocks exist in the universe under another
+	// theme; only these two sealed under the robot theme, so the expected
+	// count e stays below n and the single direction keeps its absolute
+	// weakness instead of being renormalised back to 1.
+	for index := 0; index < 8; index++ {
+		code := fmt.Sprintf("1000%02d", index)
+		profiles[code] = ThemeStockProfile{Code: code, Tags: []ThemeTag{other}}
+	}
+	members := []TodayMember{
+		{Code: "000001", CoreScore: 50, LastLimitAt: &lastSeal},
+		{Code: "000002", CoreScore: 50, LastLimitAt: &lastSeal},
+	}
+	universe := ThemeUniverse{THS: ThemeUniverseScope{
+		Size:            len(profiles),
+		ThemeMembership: map[string]int{tag.Code: 2, other.Code: 8},
+	}, SealedTHS: fixedInt(2)}
+	mainline := ComputeThemeMainline(members, profiles, asOf, nil, nil, universe)
+	if len(mainline) != 1 {
+		t.Fatalf("unexpected mainline: %+v", mainline)
+	}
+	cluster := mainline[0]
+	freshness := themeFreshness(&lastSeal, asOf, 2)
+	expectedCount := 2.0 * 2.0 / float64(len(profiles))
+	concentration := (2.0 - expectedCount) / (2.0 + expectedCount)
+	expected := (2.0 / 5.0) * concentration * 1.0 * freshness
+	if cluster.Concentration == nil || cluster.ExpectedSealCount == nil ||
+		math.Abs(*cluster.ExpectedSealCount-expectedCount) > 1e-9 ||
+		math.Abs(*cluster.Concentration-concentration) > 1e-9 {
+		t.Fatalf("concentration must use the same labeled universe: %+v", cluster)
+	}
+	if math.Abs(cluster.Weight-expected) > 1e-9 || cluster.Weight >= 1 {
+		t.Fatalf("the only mainline must keep its absolute weakness: got=%v want=%v", cluster.Weight, expected)
+	}
+}
+
+func TestThemeMainlineWideThemeWithNaturalCoverageHasNoConcentrationBonus(t *testing.T) {
+	asOf := time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai())
+	wide := ThemeTag{Code: "885999", Name: "宽主题"}
+	profiles := make(map[string]ThemeStockProfile)
+	members := make([]TodayMember, 0, 20)
+	for index := 0; index < 20; index++ {
+		code := fmt.Sprintf("2000%02d", index)
+		profiles[code] = ThemeStockProfile{Code: code, Tags: []ThemeTag{wide}}
+		members = append(members, TodayMember{Code: code, LastLimitAt: &asOf})
+	}
+	universe := ThemeUniverse{
+		THS: ThemeUniverseScope{
+			Size: 100, ThemeMembership: map[string]int{wide.Code: 100},
+		},
+		SealedTHS: fixedInt(20),
+	}
+	mainline := ComputeThemeMainline(members, profiles, asOf, nil, nil, universe)
+	if len(mainline) != 1 || mainline[0].ExpectedSealCount == nil ||
+		mainline[0].Concentration == nil || *mainline[0].Concentration != 0 ||
+		mainline[0].Weight != 0 {
+		t.Fatalf("a wide theme sealing at its natural rate must get zero concentration and strength: %+v", mainline)
+	}
+}
+
+func TestThemeConcentrationRequiresSameUniverseAndDisclosesGaps(t *testing.T) {
+	expected, concentration, ok := themeConcentration("885517", 2, 2, ThemeUniverse{})
+	if ok || expected != nil || concentration != nil {
+		t.Fatalf("a missing universe must be disclosed as unavailable: %+v %+v %v", expected, concentration, ok)
+	}
+	boardScope := ThemeUniverseScope{Size: 100, ThemeMembership: map[string]int{"em:concept:BK1": 10}}
+	expected, concentration, ok = themeConcentration("em:concept:BK1", 2, 2,
+		ThemeUniverse{Board: &boardScope})
+	if !ok || expected == nil || concentration == nil ||
+		math.Abs(*expected-0.2) > 1e-9 || math.Abs(*concentration-(1.8/2.2)) > 1e-9 {
+		t.Fatalf("board themes must use the board universe: %+v %+v %v", expected, concentration, ok)
+	}
+}
+
+func TestThemeConcentrationUsesAllLabeledSealedStocksForS(t *testing.T) {
+	asOf := time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai())
+	narrow := ThemeTag{Code: "885517", Name: "窄主题"}
+	wide := ThemeTag{Code: "885999", Name: "宽主题"}
+	profiles := map[string]ThemeStockProfile{
+		"000001": {Code: "000001", Tags: []ThemeTag{narrow}},
+		"000002": {Code: "000002", Tags: []ThemeTag{narrow}},
+	}
+	members := []TodayMember{
+		{Code: "000001", LastLimitAt: &asOf},
+		{Code: "000002", LastLimitAt: &asOf},
+	}
+	for index := 0; index < 18; index++ {
+		code := fmt.Sprintf("1000%02d", index)
+		profiles[code] = ThemeStockProfile{Code: code, Tags: []ThemeTag{wide}}
+		members = append(members, TodayMember{Code: code, LastLimitAt: &asOf})
+	}
+	universe := ThemeUniverse{
+		THS: ThemeUniverseScope{
+			Size: 100, ThemeMembership: map[string]int{narrow.Code: 20, wide.Code: 80},
+		},
+		SealedTHS: fixedInt(20),
+	}
+	mainline := ComputeThemeMainline(members, profiles, asOf, nil, nil, universe)
+	var got ThemeCluster
+	for _, cluster := range mainline {
+		if cluster.Code == narrow.Code {
+			got = cluster
+			break
+		}
+	}
+	if got.ExpectedSealCount == nil || got.Concentration == nil ||
+		math.Abs(*got.ExpectedSealCount-4) > 1e-9 ||
+		math.Abs(*got.Concentration) > 1e-9 || !got.ConcentrationAvailable {
+		t.Fatalf("S must be all labeled sealed stocks, not this direction's n: %+v", got)
+	}
+}
+
+func TestThemeMainlineWithoutIndependentSealedCountDisclosesUnavailable(t *testing.T) {
+	asOf := time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai())
+	tag := ThemeTag{Code: "885517", Name: "窄主题"}
+	profiles := map[string]ThemeStockProfile{
+		"000001": {Code: "000001", Tags: []ThemeTag{tag}},
+		"000002": {Code: "000002", Tags: []ThemeTag{tag}},
+		"100001": {Code: "100001", Tags: []ThemeTag{{Code: "885999", Name: "其他"}}},
+	}
+	members := []TodayMember{
+		{Code: "000001", LastLimitAt: &asOf},
+		{Code: "000002", LastLimitAt: &asOf},
+		{Code: "100001", LastLimitAt: &asOf},
+	}
+	mainline := ComputeThemeMainline(members, profiles, asOf, nil, nil, ThemeUniverse{
+		THS: ThemeUniverseScope{Size: 100, ThemeMembership: map[string]int{
+			"885517": 20, "885999": 80,
+		}},
+	})
+	if len(mainline) == 0 {
+		t.Fatal("expected a mainline")
+	}
+	for _, cluster := range mainline {
+		if cluster.ConcentrationAvailable || cluster.ExpectedSealCount != nil || cluster.Concentration != nil {
+			t.Fatalf("without all-sealed S, concentration cannot pretend to be precise: %+v", cluster)
+		}
 	}
 }
 
@@ -120,7 +264,7 @@ func TestThemeMainlineIgnoresHistoricalLabelDate(t *testing.T) {
 	mainline := ComputeThemeMainline([]TodayMember{
 		{Code: "000001", CoreScore: 50, LastLimitAt: timePointer(time.Date(2026, 11, 11, 9, 30, 0, 0, Shanghai()))},
 		{Code: "000002", CoreScore: 50, LastLimitAt: timePointer(time.Date(2026, 11, 11, 9, 30, 0, 0, Shanghai()))},
-	}, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil)
+	}, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil, ThemeUniverse{})
 	if len(mainline) != 2 {
 		t.Fatalf("expected both historical labels: %+v", mainline)
 	}
@@ -146,7 +290,7 @@ func TestThemeMainlineUsesLastResealForFreshness(t *testing.T) {
 		{Code: "000003", CoreScore: 50, FirstLimitAt: &oldLimit, LastLimitAt: &resealLimit},
 		{Code: "000004", CoreScore: 50, FirstLimitAt: &oldLimit, LastLimitAt: &resealLimit},
 	}
-	mainline := ComputeThemeMainline(members, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil)
+	mainline := ComputeThemeMainline(members, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil, ThemeUniverse{})
 	byCode := make(map[string]ThemeCluster, len(mainline))
 	for _, theme := range mainline {
 		byCode[theme.Code] = theme
@@ -179,7 +323,7 @@ func TestThemeFreshnessUsesSealedMemberBreadth(t *testing.T) {
 		profiles[code] = ThemeStockProfile{Code: code, Name: code, Tags: []ThemeTag{bigTag}}
 		members = append(members, TodayMember{Code: code, CoreScore: 50, FirstLimitAt: &oldLimit, LastLimitAt: &oldLimit})
 	}
-	mainline := ComputeThemeMainline(members, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil)
+	mainline := ComputeThemeMainline(members, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), nil, nil, ThemeUniverse{})
 	byCode := make(map[string]ThemeCluster, len(mainline))
 	for _, theme := range mainline {
 		byCode[theme.Code] = theme
@@ -225,6 +369,7 @@ func TestThemeMainlinePenalizesBrokenAndDownMembers(t *testing.T) {
 	down := []Event{{TradeDate: "2026-11-11", Code: "000012", Pool: PoolDown}}
 	mainline := ComputeThemeMainline(
 		members, profiles, time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai()), broken, down,
+		ThemeUniverse{},
 	)
 	byCode := make(map[string]ThemeCluster, len(mainline))
 	for _, theme := range mainline {
@@ -247,5 +392,9 @@ func TestThemeMainlinePenalizesBrokenAndDownMembers(t *testing.T) {
 }
 
 func timePointer(value time.Time) *time.Time {
+	return &value
+}
+
+func fixedInt(value int) *int {
 	return &value
 }

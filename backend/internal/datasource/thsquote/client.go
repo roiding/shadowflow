@@ -26,14 +26,13 @@ const (
 // inflate derived turnover rates by the same factor.
 const sharesPerLot = 100
 
-// lotsFromShares rounds instead of truncating: a five-minute bar can contain
-// odd-lot sells, so truncation would bias every bar downward by up to 99
-// shares and break the sum-of-bars == daily-volume invariant.
+// lotsFromShares rounds instead of truncating. Minute totals are reconciled
+// with the supplier's own minute shares, never with a different daily session.
 func lotsFromShares(shares int64) int64 {
 	if shares <= 0 {
 		return 0
 	}
-	return (shares + sharesPerLot/2) / sharesPerLot
+	return shares/sharesPerLot + (shares%sharesPerLot+sharesPerLot/2)/sharesPerLot
 }
 
 type Client struct {
@@ -423,8 +422,15 @@ func decodePoints(quote klineQuote, stock graymarket.RankRecord, fetchedAt time.
 	if quote.Code != stock.Code {
 		return nil, fmt.Errorf("%w: THS returned code %s instead of %s", graymarket.ErrDecode, quote.Code, stock.Code)
 	}
+	expectedMarket, err := marketForRecord(stock)
+	if err != nil || quote.Market != expectedMarket {
+		return nil, fmt.Errorf("%w: THS returned market %s instead of %s", graymarket.ErrDecode, quote.Market, expectedMarket)
+	}
 	indexes := make(map[string]int, len(quote.DataFields))
 	for index, field := range quote.DataFields {
+		if _, duplicate := indexes[field]; duplicate {
+			return nil, fmt.Errorf("%w: duplicate THS response field %s", graymarket.ErrDecode, field)
+		}
 		indexes[field] = index
 	}
 	for _, field := range []string{"1", "7", "8", "9", "11", "13", "19"} {
@@ -449,7 +455,7 @@ func decodePoints(quote klineQuote, stock graymarket.RankRecord, fetchedAt time.
 			return nil, fmt.Errorf("%w: THS five-minute includes later date %s", graymarket.ErrDecode, date)
 		}
 		index, ok := researchMinuteIndex(at)
-		if !ok {
+		if !ok || at.Second() != 0 || at.Nanosecond() != 0 {
 			return nil, fmt.Errorf("%w: unexpected THS five-minute time %s", graymarket.ErrDecode, at.Format("15:04"))
 		}
 		if _, duplicate := seen[index]; duplicate {
@@ -471,6 +477,11 @@ func decodePoints(quote klineQuote, stock graymarket.RankRecord, fetchedAt time.
 		if err != nil {
 			return nil, err
 		}
+		if open <= 0 || low <= 0 || closePrice <= 0 || high <= 0 ||
+			high >= float64(math.MaxInt64)/1e4 || high < math.Max(open, closePrice) ||
+			low > math.Min(open, closePrice) || low > high {
+			return nil, fmt.Errorf("%w: invalid THS OHLC at %s", graymarket.ErrDecode, at)
+		}
 		volume, err := rowInt(row, indexes["13"])
 		if err != nil || volume < 0 {
 			return nil, fmt.Errorf("%w: invalid THS volume at %s", graymarket.ErrDecode, at)
@@ -483,6 +494,8 @@ func decodePoints(quote klineQuote, stock graymarket.RankRecord, fetchedAt time.
 			TradeDate: stock.TradeDate, SnapshotAt: at, Market: stock.Market, Code: stock.Code,
 			Source: graymarket.KlineSourceTHSFiveMinute, OpenPrice: open, HighPrice: high, LowPrice: low, ClosePrice: closePrice,
 			Volume: lotsFromShares(volume), Turnover: turnover, FetchedAt: fetchedAt,
+			SourceVolumeShares: &volume, ParserVersion: graymarket.KlineParserVersion,
+			ValidationStatus: graymarket.KlineDailyVerified,
 		}
 		points = append(points, point)
 		seen[index] = struct{}{}
@@ -495,13 +508,15 @@ func decodePoints(quote klineQuote, stock graymarket.RankRecord, fetchedAt time.
 		return points[left].SnapshotAt.Before(points[right].SnapshotAt)
 	})
 	first := &points[0]
-	first.OpenPrice = stock.OpenPrice
-	first.HighPrice = math.Max(first.HighPrice, stock.OpenPrice)
-	first.LowPrice = math.Min(first.LowPrice, stock.OpenPrice)
 	last := &points[47]
-	last.ClosePrice = stock.ClosePrice
-	last.HighPrice = math.Max(last.HighPrice, stock.ClosePrice)
-	last.LowPrice = math.Min(last.LowPrice, stock.ClosePrice)
+	// Compare the unmodified supplier bars. Assigning the daily endpoints
+	// before this check would make a conflicting response appear verified.
+	if !samePrice(first.OpenPrice, stock.OpenPrice) || !samePrice(maxPrice(points), stock.HighPrice) ||
+		!samePrice(minPrice(points), stock.LowPrice) || !samePrice(last.ClosePrice, stock.ClosePrice) {
+		for index := range points {
+			points[index].ValidationStatus = graymarket.KlineDailyMismatch
+		}
+	}
 	previousClose := stock.PreviousClose
 	for index := range points {
 		if index > 0 {
@@ -514,7 +529,7 @@ func decodePoints(quote klineQuote, stock graymarket.RankRecord, fetchedAt time.
 		points[index].ChangeValue = points[index].ClosePrice - previousClose
 		points[index].ChangePct = points[index].ChangeValue / previousClose
 	}
-	if err := reconcileBarVolume(points, stock.Volume); err != nil {
+	if err := normalizeMinuteVolumes(points); err != nil {
 		return nil, err
 	}
 	for index := range points {
@@ -522,64 +537,22 @@ func decodePoints(quote klineQuote, stock graymarket.RankRecord, fetchedAt time.
 			points[index].TurnoverRate = stock.TurnoverRate * float64(points[index].Volume) / float64(stock.Volume)
 		}
 	}
-	if !samePrice(first.OpenPrice, stock.OpenPrice) || !samePrice(maxPrice(points), stock.HighPrice) ||
-		!samePrice(minPrice(points), stock.LowPrice) || !samePrice(last.ClosePrice, stock.ClosePrice) {
-		return nil, fmt.Errorf("%w: THS five-minute OHLC conflicts with the daily bar", graymarket.ErrDecode)
-	}
 	return points, nil
 }
 
-// reconcileBarVolume absorbs the sub-lot rounding drift of converting each
-// five-minute bar from shares to lots, so the archived 48 bars sum to exactly
-// the daily volume just like the Eastmoney source. Each bar can move at most
-// half a lot, so drift beyond one lot per bar means the two endpoints
-// disagree and must not be silently patched.
-func reconcileBarVolume(points []graymarket.StockKlinePoint, dailyVolume int64) error {
-	if dailyVolume <= 0 || len(points) == 0 {
-		return nil
-	}
-	var total int64
-	for _, point := range points {
-		total += point.Volume
-	}
-	drift := dailyVolume - total
-	if drift == 0 {
-		return nil
-	}
-	if drift > int64(len(points)) || drift < -int64(len(points)) {
-		return fmt.Errorf("%w: THS bar volume sums to %d but the daily bar is %d",
-			graymarket.ErrInstrumentUnavailable, total, dailyVolume)
-	}
-	// Spread the residual one lot at a time over the largest bars: positive
-	// drift adds lots, negative drift removes them from bars that have volume.
-	order := make([]int, len(points))
-	for index := range order {
-		order[index] = index
-	}
-	sort.SliceStable(order, func(left, right int) bool {
-		return points[order[left]].Volume > points[order[right]].Volume
-	})
-	step := int64(1)
-	if drift < 0 {
-		step = -1
-		drift = -drift
-	}
-	for drift > 0 {
-		applied := false
-		for _, index := range order {
-			if points[index].Volume+step < 0 {
-				continue
-			}
-			points[index].Volume += step
-			drift--
-			applied = true
-			if drift == 0 {
-				break
-			}
+// Rounding the cumulative supplier shares at each boundary keeps every prefix
+// consistent to half a lot, preserves zero-volume bars and does not manufacture
+// intraday trades from daily after-hours volume. Exact shares remain available.
+func normalizeMinuteVolumes(points []graymarket.StockKlinePoint) error {
+	var shares, previousLots int64
+	for index := range points {
+		point := &points[index]
+		if point.SourceVolumeShares == nil || *point.SourceVolumeShares < 0 || *point.SourceVolumeShares > math.MaxInt64-shares {
+			return fmt.Errorf("%w: invalid cumulative THS volume", graymarket.ErrDecode)
 		}
-		if !applied {
-			return fmt.Errorf("%w: THS bar volume reconciliation would go negative", graymarket.ErrInstrumentUnavailable)
-		}
+		shares += *point.SourceVolumeShares
+		lots := lotsFromShares(shares)
+		point.Volume, previousLots = lots-previousLots, lots
 	}
 	return nil
 }

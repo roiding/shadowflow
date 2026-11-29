@@ -343,17 +343,70 @@ type BoardMembership struct {
 }
 
 type ThemeCluster struct {
-	Code        string     `json:"code"`
-	Name        string     `json:"name"`
-	MemberCount int        `json:"member_count"`
-	Weight      float64    `json:"weight"`
-	Sources     []string   `json:"sources"`
-	Freshness   float64    `json:"freshness"`
-	SealQuality float64    `json:"seal_quality"`
-	LastSealAt  *time.Time `json:"last_seal_at"`
-	BrokenCount int        `json:"broken_count"`
-	DownCount   int        `json:"down_count"`
-	MemberCodes []string   `json:"member_codes"`
+	Code        string `json:"code"`
+	Name        string `json:"name"`
+	MemberCount int    `json:"member_count"`
+	// Weight is the fixed-range direction strength M in [0,1]. It is never
+	// divided by the strongest direction of the same snapshot, so a decaying
+	// or broken-board mainline keeps its absolute weakness.
+	Weight      float64  `json:"weight"`
+	Sources     []string `json:"sources"`
+	Freshness   float64  `json:"freshness"`
+	SealQuality float64  `json:"seal_quality"`
+	// ExpectedSealCount is e = S·m/U inside the labeled universe that shares
+	// the theme's source. Nil means the concentration term could not be
+	// evaluated; ConcentrationAvailable reports that explicitly instead of
+	// pretending the formula was complete.
+	ExpectedSealCount      *float64   `json:"expected_seal_count,omitempty"`
+	Concentration          *float64   `json:"concentration,omitempty"`
+	ConcentrationAvailable bool       `json:"concentration_available"`
+	LastSealAt             *time.Time `json:"last_seal_at"`
+	BrokenCount            int        `json:"broken_count"`
+	DownCount              int        `json:"down_count"`
+	MemberCodes            []string   `json:"member_codes"`
+}
+
+// ThemeUniverseScope is the labeled stock universe behind one theme source
+// family: every stock with at least one usable label in that family, plus the
+// per-theme membership counts. U, m and the sealed labeled count must come
+// from the same market scope and the same cross-section.
+type ThemeUniverseScope struct {
+	Size            int            `json:"size"`
+	ThemeMembership map[string]int `json:"theme_membership"`
+}
+
+type ThemeUniverse struct {
+	THS   ThemeUniverseScope  `json:"ths"`
+	Board *ThemeUniverseScope `json:"board,omitempty"`
+	// SealedTHS and SealedBoard are S in e=S*m/U. Board eligibility must be
+	// verified against every sealed member; a count gathered only while
+	// adding fallback labels is incomplete.
+	SealedTHS   *int `json:"sealed_ths,omitempty"`
+	SealedBoard *int `json:"sealed_board,omitempty"`
+}
+
+// ThemeCoverage describes the accumulated label index window. It is the
+// honest "labels observed so far" statement: a stock without any historical
+// limit-up chart classification stays unknown, and this is not a full-market
+// concept membership list.
+type ThemeCoverage struct {
+	FirstDate  string `json:"first_date"`
+	AsOf       string `json:"as_of"`
+	StockCount int    `json:"stock_count"`
+}
+
+// TodayThemeEvidence is one direction's contribution to a candidate. K is the
+// deduplicated union of same-theme co-seal days over qualified member edges;
+// Contribution is E = M·(0.60+0.40·H) before the member-level combination.
+type TodayThemeEvidence struct {
+	Code              string   `json:"code"`
+	Name              string   `json:"name"`
+	Strength          float64  `json:"strength"`
+	ExpectedSealCount *float64 `json:"expected_seal_count,omitempty"`
+	ExpectedAvailable bool     `json:"expected_available"`
+	CommonDays        int      `json:"common_days"`
+	QualifiedEdges    int      `json:"qualified_edges"`
+	Contribution      float64  `json:"contribution"`
 }
 
 // TodayMainlineGroup is one real-time mainline with its own independently
@@ -433,54 +486,56 @@ type CandidateHistoryMetrics struct {
 }
 
 type TodayCandidate struct {
-	Code                 string          `json:"code"`
-	Name                 string          `json:"name"`
-	MarketType           string          `json:"market_type"`
-	Score                float64         `json:"score"`
-	MainlineScore        float64         `json:"mainline_score"`
-	MainlineFit          float64         `json:"mainline_fit"`
-	MainlineRank         int             `json:"mainline_rank"`
-	MainlineCodes        []string        `json:"mainline_codes"`
-	CrossMainlineCount   int             `json:"cross_mainline_count"`
-	LiveScore            float64         `json:"live_score"`
-	HistoryScore         float64         `json:"history_score"`
-	RiskScore            float64         `json:"risk_score"`
-	RiskPenalty          float64         `json:"risk_penalty"`
-	Strength             float64         `json:"strength"`
-	Coverage             float64         `json:"coverage"`
-	EffectiveLinks       int             `json:"effective_links"`
-	SealDays             int             `json:"seal_days"`
-	TouchDays            int             `json:"touch_days"`
-	LastSealDate         string          `json:"last_seal_date"`
-	LastSharedDate       string          `json:"last_shared_date"`
-	StrongestCoreCode    string          `json:"strongest_core_code"`
-	StrongestCoreName    string          `json:"strongest_core_name"`
-	StrongestOverlapDays int             `json:"strongest_overlap_days"`
-	StrongestHeat        float64         `json:"strongest_heat"`
-	StrongestPhi         float64         `json:"strongest_phi"`
-	ThemeScore           float64         `json:"theme_score"`
-	Themes               []ThemeRef      `json:"themes"`
-	ThemeTags            []ThemeTag      `json:"theme_tags"`
-	TopLinks             []CandidateLink `json:"top_links"`
-	LiveAvailable        bool            `json:"live_available"`
-	ChangePercent        *float64        `json:"change_percent,omitempty"`
-	TurnoverRate         *float64        `json:"turnover_rate,omitempty"`
-	VolumeRatio          *float64        `json:"volume_ratio,omitempty"`
-	MainNetInflow        *float64        `json:"main_net_inflow,omitempty"`
-	MainNetInflowPct     *float64        `json:"main_net_inflow_pct,omitempty"`
-	DarkMoney            *float64        `json:"dark_money,omitempty"`
-	DarkMoneyPct         *float64        `json:"dark_money_pct,omitempty"`
-	TurnoverPercentile   *float64        `json:"turnover_percentile,omitempty"`
-	MainFlowPercentile   *float64        `json:"main_flow_percentile,omitempty"`
-	DarkFlowPercentile   *float64        `json:"dark_money_percentile,omitempty"`
-	TurnoverHistoryDays  int             `json:"turnover_history_days"`
-	MainFlowHistoryDays  int             `json:"main_flow_history_days"`
-	DarkFlowHistoryDays  int             `json:"dark_money_history_days"`
-	TurnoverAmount       *float64        `json:"turnover_amount,omitempty"`
-	DistanceToLimit      *float64        `json:"distance_to_limit,omitempty"`
-	LimitRatio           float64         `json:"limit_ratio"`
-	TouchedLimit         bool            `json:"touched_limit"`
-	RiskFlags            []string        `json:"risk_flags"`
+	Code                 string               `json:"code"`
+	Name                 string               `json:"name"`
+	MarketType           string               `json:"market_type"`
+	Score                float64              `json:"score"`
+	MainlineScore        float64              `json:"mainline_score"`
+	MainlineFit          float64              `json:"mainline_fit"`
+	MainlineRank         int                  `json:"mainline_rank"`
+	MainlineCodes        []string             `json:"mainline_codes"`
+	CrossMainlineCount   int                  `json:"cross_mainline_count"`
+	ThemeEvidence        []TodayThemeEvidence `json:"theme_evidence"`
+	BrokenDiscount       float64              `json:"broken_discount"`
+	LiveScore            float64              `json:"live_score"`
+	HistoryScore         float64              `json:"history_score"`
+	RiskScore            float64              `json:"risk_score"`
+	RiskPenalty          float64              `json:"risk_penalty"`
+	Strength             float64              `json:"strength"`
+	Coverage             float64              `json:"coverage"`
+	EffectiveLinks       int                  `json:"effective_links"`
+	SealDays             int                  `json:"seal_days"`
+	TouchDays            int                  `json:"touch_days"`
+	LastSealDate         string               `json:"last_seal_date"`
+	LastSharedDate       string               `json:"last_shared_date"`
+	StrongestCoreCode    string               `json:"strongest_core_code"`
+	StrongestCoreName    string               `json:"strongest_core_name"`
+	StrongestOverlapDays int                  `json:"strongest_overlap_days"`
+	StrongestHeat        float64              `json:"strongest_heat"`
+	StrongestPhi         float64              `json:"strongest_phi"`
+	ThemeScore           float64              `json:"theme_score"`
+	Themes               []ThemeRef           `json:"themes"`
+	ThemeTags            []ThemeTag           `json:"theme_tags"`
+	TopLinks             []CandidateLink      `json:"top_links"`
+	LiveAvailable        bool                 `json:"live_available"`
+	ChangePercent        *float64             `json:"change_percent,omitempty"`
+	TurnoverRate         *float64             `json:"turnover_rate,omitempty"`
+	VolumeRatio          *float64             `json:"volume_ratio,omitempty"`
+	MainNetInflow        *float64             `json:"main_net_inflow,omitempty"`
+	MainNetInflowPct     *float64             `json:"main_net_inflow_pct,omitempty"`
+	DarkMoney            *float64             `json:"dark_money,omitempty"`
+	DarkMoneyPct         *float64             `json:"dark_money_pct,omitempty"`
+	TurnoverPercentile   *float64             `json:"turnover_percentile,omitempty"`
+	MainFlowPercentile   *float64             `json:"main_flow_percentile,omitempty"`
+	DarkFlowPercentile   *float64             `json:"dark_money_percentile,omitempty"`
+	TurnoverHistoryDays  int                  `json:"turnover_history_days"`
+	MainFlowHistoryDays  int                  `json:"main_flow_history_days"`
+	DarkFlowHistoryDays  int                  `json:"dark_money_history_days"`
+	TurnoverAmount       *float64             `json:"turnover_amount,omitempty"`
+	DistanceToLimit      *float64             `json:"distance_to_limit,omitempty"`
+	LimitRatio           float64              `json:"limit_ratio"`
+	TouchedLimit         bool                 `json:"touched_limit"`
+	RiskFlags            []string             `json:"risk_flags"`
 	quoteFetchedAt       time.Time
 	darkMoneyAvailable   bool
 	listingDate          string
@@ -488,29 +543,37 @@ type TodayCandidate struct {
 }
 
 type TodayNetwork struct {
-	TradeDate             string                      `json:"trade_date"`
-	SnapshotAt            time.Time                   `json:"snapshot_at"`
-	TradeStatus           string                      `json:"trade_status"`
-	TradeStatusName       string                      `json:"trade_status_name"`
-	SealedCount           int                         `json:"sealed_count"`
-	BrokenCount           int                         `json:"broken_count"`
-	DownCount             int                         `json:"down_count"`
-	HistoryAsOf           string                      `json:"history_as_of"`
-	LookbackDays          int                         `json:"lookback_days"`
-	Scope                 string                      `json:"scope"`
-	MinOverlap            int                         `json:"min_overlap"`
-	Coverage              Coverage                    `json:"coverage"`
-	HistoryAvailable      bool                        `json:"history_available"`
-	Members               []TodayMember               `json:"members"`
-	Cores                 []TodayCore                 `json:"cores"`
-	Candidates            []TodayCandidate            `json:"candidates"`
-	CandidateLimit        int                         `json:"candidate_limit"`
-	MainlineThemes        []MainlineTheme             `json:"mainline_themes"`
-	ThemeMainline         []ThemeCluster              `json:"theme_mainline"`
-	MainlineCandidates    []TodayMainlineGroup        `json:"mainline_candidates"`
-	MainlineIntersections []TodayMainlineIntersection `json:"mainline_intersections"`
-	LiveCandidate         bool                        `json:"live_candidate"`
-	LiveUnavailable       bool                        `json:"live_unavailable"`
+	TradeDate               string                      `json:"trade_date"`
+	SnapshotAt              time.Time                   `json:"snapshot_at"`
+	TradeStatus             string                      `json:"trade_status"`
+	TradeStatusName         string                      `json:"trade_status_name"`
+	SealedCount             int                         `json:"sealed_count"`
+	BrokenCount             int                         `json:"broken_count"`
+	DownCount               int                         `json:"down_count"`
+	HistoryAsOf             string                      `json:"history_as_of"`
+	LookbackDays            int                         `json:"lookback_days"`
+	Scope                   string                      `json:"scope"`
+	MinOverlap              int                         `json:"min_overlap"`
+	Coverage                Coverage                    `json:"coverage"`
+	HistoryAvailable        bool                        `json:"history_available"`
+	Members                 []TodayMember               `json:"members"`
+	Cores                   []TodayCore                 `json:"cores"`
+	Candidates              []TodayCandidate            `json:"candidates"`
+	CandidateLimit          int                         `json:"candidate_limit"`
+	ScoreVersion            string                      `json:"score_version"`
+	RankBasis               string                      `json:"rank_basis"`
+	QuoteStatus             string                      `json:"quote_status"`
+	QuoteFetchedAt          *time.Time                  `json:"quote_fetched_at,omitempty"`
+	QuoteProvider           string                      `json:"quote_provider,omitempty"`
+	DarkMoneyRequestedCount int                         `json:"dark_money_requested_count"`
+	CommonLimitUpDays       int                         `json:"common_limit_up_days"`
+	ThemeCoverage           *ThemeCoverage              `json:"theme_coverage,omitempty"`
+	MainlineThemes          []MainlineTheme             `json:"mainline_themes"`
+	ThemeMainline           []ThemeCluster              `json:"theme_mainline"`
+	MainlineCandidates      []TodayMainlineGroup        `json:"mainline_candidates"`
+	MainlineIntersections   []TodayMainlineIntersection `json:"mainline_intersections"`
+	LiveCandidate           bool                        `json:"live_candidate"`
+	LiveUnavailable         bool                        `json:"live_unavailable"`
 }
 
 // LiveQuote is the read-only quote projection used to confirm an intraday
@@ -536,6 +599,21 @@ type LiveQuote struct {
 
 type LiveQuoteReader interface {
 	ReadLiveQuotes(context.Context, []string) (map[string]LiveQuote, error)
+}
+
+// ThemeAccumulatedReader reads the accumulated THS limit-up chart label index
+// up to asOf without a lookback cap. The 365-day event window must not
+// silently truncate labels that were first observed earlier.
+type ThemeAccumulatedReader interface {
+	ReadAccumulatedThemeProfiles(context.Context, string, string, []string) ([]ThemeStockProfile, ThemeCoverage, error)
+}
+
+// ThemeDayMembershipReader returns, per explicit theme, the per-day
+// classification membership recorded on each archive day. It is the evidence
+// source for same-theme co-seal days: the label must have been written on
+// that day, so today's accumulated index never rewrites history.
+type ThemeDayMembershipReader interface {
+	ReadThemeDayMembership(context.Context, string, string, string, []string) (map[string]map[string][]string, error)
 }
 
 // LiveDarkMoney is the latest same-day dark-money tick for one stock. The

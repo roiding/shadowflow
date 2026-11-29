@@ -137,10 +137,10 @@ func TestAnalyzeTodayDeduplicatesRepeatedHistoryEvents(t *testing.T) {
 		link.ConditionalProbability != 1 || link.Lift != 3 || link.HeatAdjustedOverlap != 1.5 {
 		t.Fatalf("duplicate dates must not inflate link metrics: %+v", link)
 	}
-	if len(network.Candidates) != 1 || network.Candidates[0].Code != "000010" ||
-		network.Candidates[0].SealDays != 1 || network.Candidates[0].EffectiveLinks != 2 ||
-		network.Candidates[0].Strength <= 0 {
-		t.Fatalf("duplicate events must not inflate candidate history: %+v", network.Candidates)
+	// v2 ranks only stocks with explicit direction membership; a co-seal-only
+	// candidate without any theme profile is intentionally not ranked.
+	if len(network.Candidates) != 0 {
+		t.Fatalf("co-seal-only candidates must not pretend to be ranked: %+v", network.Candidates)
 	}
 }
 
@@ -252,56 +252,16 @@ func TestAnalyzeTodayRanksNonSealedCoSealCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(network.Candidates) != 2 {
-		t.Fatalf("expected two non-sealed candidates, got %+v", network.Candidates)
-	}
+	// Without any theme profile there is no direction, so v2 returns no
+	// candidates; the co-seal graph itself is still intact.
 	if network.MainlineThemes == nil {
 		t.Fatal("mainline themes must be a non-nil empty array when no theme lookup is configured")
 	}
-	for _, candidate := range network.Candidates {
-		if candidate.Themes == nil {
-			t.Fatalf("candidate themes must be a non-nil empty array: %+v", candidate)
-		}
+	if len(network.Candidates) != 0 {
+		t.Fatalf("v2 must not rank co-seal-only candidates without a direction: %+v", network.Candidates)
 	}
-	first := network.Candidates[0]
-	if first.Code != "000010" || first.EffectiveLinks != 2 || first.SealDays != 3 ||
-		first.StrongestCoreCode != "000001" || first.StrongestOverlapDays != 3 ||
-		len(first.TopLinks) != 2 || first.TopLinks[0].CoreCode != "000001" || first.TopLinks[0].OverlapDays != 3 {
-		t.Fatalf("unexpected strongest candidate: %+v", first)
-	}
-	if first.Score <= network.Candidates[1].Score || first.Score <= 0 || first.Score > 100 {
-		t.Fatalf("candidate scores must be ordered and bounded: %+v", network.Candidates)
-	}
-	for _, candidate := range network.Candidates {
-		if candidate.Code == "000001" || candidate.Code == "000002" {
-			t.Fatalf("a sealed member leaked into candidates: %+v", candidate)
-		}
-	}
-	limited, err := AnalyzeToday(context.Background(), TodayInput{
-		Snapshot: snapshot, History: history, HistoryFrom: "2025-11-10",
-		LookbackDays: 365, MinOverlap: 1, TopCores: 2, CandidateLimit: 1,
-	})
-	if err != nil || len(limited.Candidates) != 1 || limited.Candidates[0].Code != "000010" {
-		t.Fatalf("candidate limit was not applied: %+v %v", limited.Candidates, err)
-	}
-	fullInput := TodayInput{
-		Snapshot: snapshot, History: history, HistoryFrom: "2025-11-10",
-		LookbackDays: 365, MinOverlap: 1, TopCores: 2, CandidateLimit: 1,
-		IncludeAllCandidates: true,
-	}
-	all, err := AnalyzeToday(context.Background(), fullInput)
-	if err != nil || len(all.Candidates) != 2 {
-		t.Fatalf("internal static pass must retain all candidates: %+v %v", all.Candidates, err)
-	}
-	fullInput.CandidateFilter = map[string]struct{}{"000020": {}}
-	filtered, err := AnalyzeToday(context.Background(), fullInput)
-	if err != nil || len(filtered.Candidates) != 1 || filtered.Candidates[0].Code != "000020" {
-		t.Fatalf("filtered pass lost candidate: %+v %v", filtered.Candidates, err)
-	}
-	for _, candidate := range all.Candidates {
-		if candidate.Code == "000020" && math.Abs(candidate.HistoryScore-filtered.Candidates[0].HistoryScore) > 1e-9 {
-			t.Fatalf("filter must preserve full-universe historical normalisation: all=%+v filtered=%+v", candidate, filtered.Candidates[0])
-		}
+	if len(network.Members) != 2 || len(network.Cores) == 0 {
+		t.Fatalf("the sealed member graph must survive: %+v", network.Members)
 	}
 }
 
@@ -437,7 +397,11 @@ func TestAnalyzeTodayUsesHistoricalTHSThemeClusters(t *testing.T) {
 		t.Fatalf("Eastmoney-compatible mainline field must stay empty: %+v", network.MainlineThemes)
 	}
 	if len(network.ThemeMainline) != 1 || network.ThemeMainline[0].Code != robot.Code ||
-		network.ThemeMainline[0].MemberCount != 2 || network.ThemeMainline[0].Weight != 1 {
+		network.ThemeMainline[0].MemberCount != 2 ||
+		math.Abs(network.ThemeMainline[0].Weight-0.4) > 1e-9 ||
+		network.ThemeMainline[0].ConcentrationAvailable {
+		// Without a labeled-universe read the concentration term is disclosed
+		// as unavailable and the strength stays at n/(n+3).
 		t.Fatalf("unexpected THS mainline themes: %+v", network.ThemeMainline)
 	}
 	byCode := make(map[string]TodayCandidate, len(network.Candidates))
@@ -445,18 +409,17 @@ func TestAnalyzeTodayUsesHistoricalTHSThemeClusters(t *testing.T) {
 		byCode[candidate.Code] = candidate
 	}
 	themed := byCode["000010"]
-	if math.Abs(themed.ThemeScore-(6.0/8.0)) > 1e-9 || len(themed.ThemeTags) != 1 || themed.ThemeTags[0].Code != robot.Code {
+	if math.Abs(themed.ThemeScore-0.4) > 1e-9 || len(themed.ThemeTags) != 1 || themed.ThemeTags[0].Code != robot.Code {
 		t.Fatalf("mainline candidate did not receive theme alignment: %+v", themed)
 	}
-	unthemed := byCode["000020"]
-	if unthemed.ThemeScore != 0 || len(unthemed.ThemeTags) != 0 {
-		t.Fatalf("non-mainline candidate received theme alignment: %+v", unthemed)
+	if _, ranked := byCode["000020"]; ranked {
+		t.Fatalf("a candidate without direction membership must not be ranked: %+v", network.Candidates)
 	}
-	if themed.Score <= unthemed.Score {
-		t.Fatalf("theme alignment did not lift the mainline candidate: %+v", network.Candidates)
+	if math.Abs(themed.Score-100*0.4*TodayMembershipBase) > 1e-9 {
+		t.Fatalf("membership base must be the whole score without history evidence: %+v", themed)
 	}
 	themeOnly, exists := byCode["000030"]
-	if !exists || math.Abs(themeOnly.ThemeScore-(6.0/8.0)) > 1e-9 || themeOnly.EffectiveLinks != 0 ||
+	if !exists || math.Abs(themeOnly.ThemeScore-0.4) > 1e-9 || themeOnly.EffectiveLinks != 0 ||
 		themeOnly.Strength != 0 || themeOnly.Score <= 0 {
 		t.Fatalf("theme-only candidate was not added explicitly: %+v", themeOnly)
 	}
@@ -544,16 +507,10 @@ func TestAnalyzeTodayBuildsIntersectingMainlineCandidateGroups(t *testing.T) {
 	}
 }
 
-func TestTodayCandidateWeightsSumToOne(t *testing.T) {
-	total := TodayCandidateWeightLive + TodayCandidateWeightMainline +
-		TodayCandidateWeightHistory + TodayCandidateWeightCoverage
+func TestTodayMembershipWeightsSumToOne(t *testing.T) {
+	total := TodayMembershipBase + TodayMembershipHistoryBoost
 	if math.Abs(total-1) > 1e-12 {
-		t.Fatalf("candidate weights must sum to one, got %v", total)
-	}
-	liveTotal := TodayLiveWeightStart + TodayLiveWeightRoom + TodayLiveWeightTurnover +
-		TodayLiveWeightVolume + TodayLiveWeightFlow + TodayLiveWeightDark
-	if math.Abs(liveTotal-1) > 1e-12 {
-		t.Fatalf("live confirmation weights must sum to one, got %v", liveTotal)
+		t.Fatalf("membership base and history boost must sum to one, got %v", total)
 	}
 }
 
@@ -577,20 +534,15 @@ func TestLatestResearchMinuteIndexUsesCompletedBucket(t *testing.T) {
 	}
 }
 
-func TestScoreTodayCandidatesDoesNotRewardRecentLimitCount(t *testing.T) {
+func TestScoreTodayCandidatesV2DropsCandidatesWithoutDirectionMembership(t *testing.T) {
+	cluster := ThemeCluster{Code: "885517", Name: "机器人概念", MemberCount: 2, Weight: 0.5, MemberCodes: []string{"000001", "000002"}}
 	candidates := []TodayCandidate{
-		{
-			Code: "000001", Name: "近期常涨停", ThemeScore: 0, Coverage: 0.9,
-			SealDays: 20, TouchDays: 40, LastSealDate: "2026-11-10", HistoryScore: 1,
-		},
-		{
-			Code: "000002", Name: "今日主线候选", ThemeScore: 0.8, Coverage: 0.5,
-			SealDays: 2, TouchDays: 2, LastSealDate: "2026-11-05", HistoryScore: 0.7,
-		},
+		{Code: "000001", Name: "有方向归属", themeFits: []themeFit{{Cluster: cluster, Tag: ThemeTag{Code: cluster.Code}, Fit: cluster.Weight}}},
+		{Code: "000002", Name: "仅历史共封", HistoryScore: 1, Coverage: 0.9},
 	}
-	scored := scoreTodayCandidates(candidates, nil, nil, nil)
-	if scored[0].Code != "000002" || scored[0].Score <= scored[1].Score {
-		t.Fatalf("today's mainline must outrank a recent-limit-frequency candidate: %+v", scored)
+	scored := scoreTodayCandidatesV2(candidates, nil, nil, nil, nil)
+	if len(scored) != 1 || scored[0].Code != "000001" || scored[0].Score <= 0 {
+		t.Fatalf("v2 ranks only stocks with explicit direction membership: %+v", scored)
 	}
 }
 
@@ -599,8 +551,8 @@ func TestLiveCandidateUsesBoardSpecificLimitRatio(t *testing.T) {
 	if limitUpRatio("600002") != 0.10 {
 		t.Fatalf("main-board ST must use the current 10%% limit, got %v", limitUpRatio("600002"))
 	}
-	main := TodayCandidate{Code: "600001", Name: "主板股", HistoryScore: 0, ThemeScore: 0}
-	gem := TodayCandidate{Code: "300001", Name: "创业板股", HistoryScore: 0, ThemeScore: 0}
+	main := TodayCandidate{Code: "600001", Name: "主板股"}
+	gem := TodayCandidate{Code: "300001", Name: "创业板股"}
 	quotes := map[string]LiveQuote{
 		"600001": {
 			Code: "600001", Available: true, PreviousClose: 10, HighPrice: 11,
@@ -611,211 +563,43 @@ func TestLiveCandidateUsesBoardSpecificLimitRatio(t *testing.T) {
 			ChangePct: 0.15, TurnoverRate: 0.05, ListingDate: "20200101", FetchedAt: now,
 		},
 	}
-	scored := scoreTodayCandidates([]TodayCandidate{main, gem}, quotes, nil, nil)
-	byCode := make(map[string]TodayCandidate, len(scored))
-	for _, candidate := range scored {
-		byCode[candidate.Code] = candidate
+	if !populateLiveCandidate(&main, quotes) || !populateLiveCandidate(&gem, quotes) {
+		t.Fatal("display quotes must attach")
 	}
-	mainScored, mainExists := byCode["600001"]
-	gemScored, gemExists := byCode["300001"]
-	if !mainExists || !gemExists || mainScored.LimitRatio != 10 || gemScored.LimitRatio != 20 ||
-		!mainScored.TouchedLimit || gemScored.TouchedLimit ||
-		mainScored.DistanceToLimit == nil || *mainScored.DistanceToLimit <= 0 ||
-		gemScored.DistanceToLimit == nil || math.Abs(*gemScored.DistanceToLimit-5) > 1e-9 {
-		t.Fatalf("board-specific limit distance or touch flag is wrong: %+v", scored)
-	}
-}
-
-func TestLiveCandidatePrefersRoomAndPenalizesTouchedLimit(t *testing.T) {
-	now := time.Date(2026, 11, 11, 14, 30, 0, 0, Shanghai())
-	candidates := []TodayCandidate{
-		{Code: "600001", Name: "接近涨停", ThemeScore: 0, HistoryScore: 0},
-		{Code: "600002", Name: "仍有空间", ThemeScore: 0, HistoryScore: 0},
-		{Code: "600003", Name: "触板未封", ThemeScore: 0, HistoryScore: 0},
-	}
-	quotes := map[string]LiveQuote{
-		"600001": {
-			Code: "600001", Available: true, PreviousClose: 10, HighPrice: 10.9,
-			ChangePct: 0.087, TurnoverRate: 0.05, VolumeRatio: floatPointer(1),
-			MainFlowPct: floatPointer(5), ListingDate: "20200101", FetchedAt: now,
-		},
-		"600002": {
-			Code: "600002", Available: true, PreviousClose: 10, HighPrice: 10.5,
-			ChangePct: 0.04, TurnoverRate: 0.05, VolumeRatio: floatPointer(1),
-			MainFlowPct: floatPointer(5), ListingDate: "20200101", FetchedAt: now,
-		},
-		"600003": {
-			Code: "600003", Available: true, PreviousClose: 10, HighPrice: 11,
-			ChangePct: 0.04, TurnoverRate: 0.05, VolumeRatio: floatPointer(1),
-			MainFlowPct: floatPointer(5), ListingDate: "20200101", FetchedAt: now,
-		},
-	}
-	scored := scoreTodayCandidates(candidates, quotes, nil, nil)
-	byCode := make(map[string]TodayCandidate, len(scored))
-	for _, candidate := range scored {
-		byCode[candidate.Code] = candidate
-	}
-	if byCode["600002"].LiveScore <= byCode["600001"].LiveScore {
-		t.Fatalf("remaining room must outrank near-limit progress: %+v", scored)
-	}
-	if byCode["600003"].LiveScore >= byCode["600002"].LiveScore {
-		t.Fatalf("touched-but-unsealed must be penalized, not rewarded: %+v", scored)
-	}
-	for _, expected := range []string{"涨幅接近涨停", "距涨停不足1.5%"} {
-		found := false
-		for _, flag := range byCode["600001"].RiskFlags {
-			if flag == expected {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("missing risk flag %q: %+v", expected, byCode["600001"].RiskFlags)
-		}
-	}
-	if byCode["600003"].RiskPenalty <= byCode["600002"].RiskPenalty {
-		t.Fatalf("touched-but-unsealed risk penalty was not applied: %+v", scored)
-	}
-}
-
-func TestLiveCandidateUsesOwnHistoricalTurnoverPercentile(t *testing.T) {
-	now := time.Date(2026, 11, 11, 14, 30, 0, 0, Shanghai())
-	candidates := []TodayCandidate{
-		{Code: "600001", Name: "自身历史高换手", ThemeScore: 0, HistoryScore: 0, LastSealDate: "2026-11-01", SealDays: 1},
-		{Code: "600002", Name: "自身历史低换手", ThemeScore: 0, HistoryScore: 0, LastSealDate: "2026-11-01", SealDays: 1},
-	}
-	quotes := map[string]LiveQuote{
-		"600001": {
-			Code: "600001", Available: true, PreviousClose: 10, HighPrice: 10.4,
-			ChangePct: 0.04, TurnoverRate: 0.03, Turnover: 100_000_000,
-			ListingDate: "20200101", FetchedAt: now,
-		},
-		"600002": {
-			Code: "600002", Available: true, PreviousClose: 10, HighPrice: 10.4,
-			ChangePct: 0.04, TurnoverRate: 0.06, Turnover: 100_000_000,
-			ListingDate: "20200101", FetchedAt: now,
-		},
-	}
-	histories := map[string]CandidateHistoryMetrics{
-		"600001": {TurnoverRates: []float64{1, 1.2, 1.4, 1.6, 1.8}},
-		"600002": {TurnoverRates: []float64{8, 9, 10, 11, 12}},
-	}
-	scored := scoreTodayCandidates(candidates, quotes, histories, nil)
-	byCode := make(map[string]TodayCandidate, len(scored))
-	for _, candidate := range scored {
-		byCode[candidate.Code] = candidate
-	}
-	if byCode["600001"].LiveScore <= byCode["600002"].LiveScore {
-		t.Fatalf("a stock should be judged against its own turnover history: %+v", scored)
-	}
-	if byCode["600001"].TurnoverPercentile == nil ||
-		math.Abs(*byCode["600001"].TurnoverPercentile-100) > 1e-6 ||
-		byCode["600002"].TurnoverPercentile == nil ||
-		math.Abs(*byCode["600002"].TurnoverPercentile-0) > 1e-6 {
-		t.Fatalf("self-history turnover percentiles were not exposed: %+v", byCode)
-	}
-}
-
-func TestHighTurnoverRiskUsesOwnHistoryPercentile(t *testing.T) {
-	now := time.Date(2026, 11, 11, 14, 30, 0, 0, Shanghai())
-	candidate := TodayCandidate{
-		Code: "600001", Name: "自身历史放量", ThemeScore: 0, HistoryScore: 0,
-		LastSealDate: "2026-11-01", SealDays: 1,
-	}
-	scored := scoreTodayCandidates([]TodayCandidate{candidate}, map[string]LiveQuote{
-		"600001": {
-			Code: "600001", Available: true, PreviousClose: 10, HighPrice: 10.4,
-			ChangePct: 0.04, TurnoverRate: 0.10,
-			Turnover: 100_000_000, ListingDate: "20200101", FetchedAt: now,
-		},
-	}, map[string]CandidateHistoryMetrics{
-		"600001": {TurnoverRates: []float64{1, 2, 3, 4, 5}},
-	}, nil)
-	if len(scored) != 1 || scored[0].TurnoverPercentile == nil ||
-		*scored[0].TurnoverPercentile < 90 {
-		t.Fatalf("self-history turnover percentile is missing: %+v", scored)
-	}
-	found := false
-	for _, flag := range scored[0].RiskFlags {
-		if flag == "换手处于自身历史前10%" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("self-history turnover risk flag is missing: %+v", scored[0].RiskFlags)
-	}
-}
-
-func TestLiveCandidateUsesDarkMoneySelfHistoryPercentile(t *testing.T) {
-	now := time.Date(2026, 11, 11, 14, 30, 0, 0, Shanghai())
-	candidate := TodayCandidate{
-		Code: "600001", Name: "暗盘样本", ThemeScore: 0, HistoryScore: 0,
-		LastSealDate: "2026-11-01", SealDays: 1,
-	}
-	scored := scoreTodayCandidates([]TodayCandidate{candidate}, map[string]LiveQuote{
-		"600001": {
-			Code: "600001", Available: true, PreviousClose: 10, HighPrice: 10.4,
-			ChangePct: 0.04, TurnoverRate: 0.05, Turnover: 100_000_000,
-			ListingDate: "20200101", FetchedAt: now,
-		},
-	}, map[string]CandidateHistoryMetrics{
-		"600001": {DarkFlowPcts: []float64{1, 2, 3, 4, 5}},
-	}, map[string]LiveDarkMoney{
-		"600001": {Code: "600001", Available: true, DarkMoney: 10_000_000},
-	})
-	if len(scored) != 1 || scored[0].DarkMoney == nil || *scored[0].DarkMoney != 10_000_000 ||
-		scored[0].DarkMoneyPct == nil || math.Abs(*scored[0].DarkMoneyPct-10) > 1e-9 ||
-		scored[0].DarkFlowPercentile == nil || math.Abs(*scored[0].DarkFlowPercentile-100) > 1e-9 {
-		t.Fatalf("dark-money self-history percentile was not used: %+v", scored)
-	}
-}
-
-func TestSparseSelfHistoryShrinksTowardNeutral(t *testing.T) {
-	if got := shrinkSparsePercentile(1, 5); math.Abs(got-0.75) > 1e-9 {
-		t.Fatalf("5-sample percentile should shrink to 0.75, got %v", got)
-	}
-	if got := shrinkSparsePercentile(1, 20); math.Abs(got-0.9) > 1e-9 {
-		t.Fatalf("20-sample percentile should shrink to 0.9, got %v", got)
-	}
-	if got := shrinkSparsePercentile(0, 20); math.Abs(got-0.1) > 1e-9 {
-		t.Fatalf("zero percentile should shrink to 0.1, got %v", got)
-	}
-}
-
-func TestCandidateCoverageIsSquareRootDamped(t *testing.T) {
-	low := blendedCandidateScore(0.5, 0.5, 0.5, 0.25, 1, true)
-	high := blendedCandidateScore(0.5, 0.5, 0.5, 1, 1, true)
-	if math.Abs((high-low)-5) > 1e-9 {
-		t.Fatalf("coverage should be square-root damped, low=%v high=%v", low, high)
+	if limitUpRatio("600001")*100 != 10 || limitUpRatio("300001")*100 != 20 ||
+		!main.TouchedLimit || gem.TouchedLimit ||
+		main.DistanceToLimit == nil || *main.DistanceToLimit <= 0 ||
+		gem.DistanceToLimit == nil || math.Abs(*gem.DistanceToLimit-5) > 1e-9 {
+		t.Fatalf("board-specific limit distance or touch flag is wrong: %+v %+v", main, gem)
 	}
 }
 
 func TestLiveCandidateRiskFlagsIncludeSTNewListingAndLowLiquidity(t *testing.T) {
 	now := time.Date(2026, 11, 11, 14, 30, 0, 0, Shanghai())
-	candidate := TodayCandidate{
-		Code: "600002", Name: "*ST样本", ThemeScore: 0, HistoryScore: 0,
-	}
-	scored := scoreTodayCandidates([]TodayCandidate{candidate}, map[string]LiveQuote{
+	candidate := TodayCandidate{Code: "600002", Name: "*ST样本"}
+	if !populateLiveCandidate(&candidate, map[string]LiveQuote{
 		"600002": {
 			Code: "600002", Available: true, PreviousClose: 10, HighPrice: 10.1,
 			ChangePct: 0.01, TurnoverRate: 0.005, VolumeRatio: floatPointer(0.3),
 			ListingDate: "20261020", FetchedAt: now,
 		},
-	}, nil, nil)
-	if len(scored) != 1 || scored[0].RiskScore >= 1 || scored[0].RiskPenalty <= 0 {
-		t.Fatalf("risk score was not reduced: %+v", scored)
+	}) {
+		t.Fatal("display quotes must attach")
+	}
+	risk := candidateRiskScore(&candidate)
+	if risk.score >= 1 {
+		t.Fatalf("risk score was not reduced: %+v", risk)
 	}
 	for _, expected := range []string{"ST", "上市不足60日", "换手不足1%", "量比不足0.5", "成交额不足2000万", "近一年无收盘封板"} {
 		found := false
-		for _, flag := range scored[0].RiskFlags {
+		for _, flag := range risk.flags {
 			if flag == expected {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("missing risk flag %q: %+v", expected, scored[0].RiskFlags)
+			t.Fatalf("missing risk flag %q: %+v", expected, risk.flags)
 		}
 	}
 }

@@ -21,6 +21,7 @@
     "2026-10-07"
   ],
   "workdays": [],
+  "covered_years": [2026],
   "valid_through": "2026-12-31",
   "updated_at": "2026-08-17T00:00:00+08:00",
   "source": "https://www.sse.com.cn/disclosure/dealinstruc/closed/"

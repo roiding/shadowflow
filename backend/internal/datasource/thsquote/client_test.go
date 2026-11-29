@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -148,7 +149,7 @@ func TestFetchStockKline5mBuildsOneStockArchiveCurve(t *testing.T) {
 	}
 }
 
-func TestFetchStockKline5mReconcilesBarVolumeToDailyTotal(t *testing.T) {
+func TestFetchStockKline5mRoundsItsOwnMinuteVolume(t *testing.T) {
 	location := time.FixedZone("Asia/Shanghai", 8*60*60)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		values := make([][]any, 0, 48)
@@ -157,8 +158,8 @@ func TestFetchStockKline5mReconcilesBarVolumeToDailyTotal(t *testing.T) {
 			if index >= 24 {
 				at = time.Date(2026, 11, 13, 13, 5, 0, 0, location).Add(time.Duration(index-24) * 5 * time.Minute)
 			}
-			// Each bar is an odd number of shares, so per-bar rounding to lots
-			// accumulates drift that the daily total must still absorb.
+			// Round cumulative minute shares; the daily session can also
+			// include after-hours volume that is absent from these 48 bars.
 			values = append(values, []any{at.UnixMilli(), 10.0, 10.1, 9.9, 10.0, 250, 10})
 		}
 		_ = json.NewEncoder(writer).Encode(map[string]any{
@@ -175,24 +176,89 @@ func TestFetchStockKline5mReconcilesBarVolumeToDailyTotal(t *testing.T) {
 		Code: "000001", TradeDate: "2026-11-13",
 		SnapshotAt: time.Date(2026, 11, 13, 15, 0, 0, 0, location),
 		OpenPrice:  10, HighPrice: 10.1, LowPrice: 9.9, ClosePrice: 10, PreviousClose: 9.8,
-		// 48 bars x 250 shares = 12000 shares = 120 lots.
-		Volume: 120, TurnoverRate: 0.02,
+		Volume: 150, TurnoverRate: 0.02,
 	}
 	points, err := NewClient(server.URL, server.Client()).FetchStockKline5m(context.Background(), stock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var total int64
-	for _, point := range points {
+	for index, point := range points {
 		total += point.Volume
-		// 250 shares rounds to 3 lots per bar; absorbing the aggregate drift
-		// may take one lot back from a bar, never move it outside that range.
 		if point.Volume < 2 || point.Volume > 3 {
 			t.Fatalf("bar volume moved outside the rounding range: %d", point.Volume)
 		}
+		if point.SourceVolumeShares == nil || *point.SourceVolumeShares != 250 ||
+			total != lotsFromShares(int64(index+1)*250) {
+			t.Fatalf("minute share provenance or cumulative rounding lost: %+v", point)
+		}
 	}
-	if total != stock.Volume {
-		t.Fatalf("bar volume sums to %d, want the daily total %d", total, stock.Volume)
+	if total != 120 {
+		t.Fatalf("bar volume sums to %d, want minute shares / 100 = 120", total)
+	}
+}
+
+func TestTHSRejectsUnmodifiedEndpointConflictsAndInvalidBars(t *testing.T) {
+	zone := time.FixedZone("Asia/Shanghai", 28800)
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*klineQuote)
+		wantStale  bool
+		wantReject bool
+	}{
+		{"first open conflict", func(q *klineQuote) { q.Value[0][1] = json.RawMessage(`9.7`) }, true, false},
+		{"last close conflict", func(q *klineQuote) { q.Value[47][4] = json.RawMessage(`9.6`) }, true, false},
+		{"invalid middle OHLC", func(q *klineQuote) { q.Value[20][1] = json.RawMessage(`12`) }, false, true},
+		{"wrong market", func(q *klineQuote) { q.Market = "17" }, false, true},
+		{"duplicate field", func(q *klineQuote) { q.DataFields = append(q.DataFields, "7") }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := klineQuote{Code: "000001", Market: "33", DataFields: []string{"1", "7", "8", "9", "11", "13", "19"}}
+			for index := 0; index < 48; index++ {
+				at := time.Date(2026, 11, 13, 9, 35, 0, 0, zone).Add(time.Duration(index) * 5 * time.Minute)
+				if index >= 24 {
+					at = time.Date(2026, 11, 13, 13, 5, 0, 0, zone).Add(time.Duration(index-24) * 5 * time.Minute)
+				}
+				row := make([]json.RawMessage, 7)
+				for col, value := range []any{at.UnixMilli(), 10, 11, 9, 10.5, 200, 2000} {
+					row[col], _ = json.Marshal(value)
+				}
+				q.Value = append(q.Value, row)
+			}
+			stock := graymarket.RankRecord{Code: "000001", Market: 0, TradeDate: "2026-11-13", OpenPrice: 10,
+				HighPrice: 11, LowPrice: 9, ClosePrice: 10.5, PreviousClose: 10, Volume: 96, TurnoverRate: 0.01}
+			tc.mutate(&q)
+			points, err := decodePoints(q, stock, time.Now())
+			if tc.wantReject {
+				if err == nil || points != nil {
+					t.Fatalf("invalid source data was silently accepted: %d %v", len(points), err)
+				}
+				return
+			}
+			if err != nil || len(points) != 48 ||
+				tc.wantStale && points[0].ValidationStatus != graymarket.KlineDailyMismatch {
+				t.Fatalf("native source was not retained with stale-daily evidence: %d %v", len(points), err)
+			}
+		})
+	}
+}
+
+func TestMinuteVolumeNormalizationPreservesEmptyBarsAndBounds(t *testing.T) {
+	shares := []int64{149, 0, 101, 0}
+	points := make([]graymarket.StockKlinePoint, len(shares))
+	for index := range points {
+		points[index].SourceVolumeShares = &shares[index]
+	}
+	if err := normalizeMinuteVolumes(points); err != nil {
+		t.Fatal(err)
+	}
+	for index, want := range []int64{1, 0, 2, 0} {
+		if points[index].Volume != want {
+			t.Fatalf("volume[%d]=%d, want %d", index, points[index].Volume, want)
+		}
+	}
+	if lotsFromShares(math.MaxInt64) <= 0 {
+		t.Fatal("overflow in volume conversion")
 	}
 }
 

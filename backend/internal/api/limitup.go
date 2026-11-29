@@ -24,12 +24,6 @@ type candidateHistoryReader interface {
 	ReadCandidateHistoryMetrics(context.Context, string, []string, int, int) (map[string]limitup.CandidateHistoryMetrics, error)
 }
 
-// Quotes are fetched through a batched upstream endpoint. A larger batch
-// avoids one HTTP round trip per handful of candidates. Dark-money ticks are
-// deliberately not part of this loop: they require one request per stock and
-// are read once, only for the small pool that can still enter the top N.
-const todayCandidateBatchSize = 100
-
 func limitUpQuery(request *http.Request) (limitup.Query, error) {
 	values := request.URL.Query()
 	allowed := map[string]bool{"as_of": true, "days": true, "scope": true, "event": true, "min_overlap": true, "limit": true, "order": true}
@@ -197,6 +191,9 @@ func (server *Server) limitUpTodayNetwork(response http.ResponseWriter, request 
 	historyDuration := time.Duration(0)
 	themeDuration := time.Duration(0)
 	boardDuration := time.Duration(0)
+	var themeCoverage *limitup.ThemeCoverage
+	themeReadAttempted := false
+	themeReadFailed := false
 	historyAsOf, err := server.limitUpHistoryDays.LatestLimitUpDay(request.Context(), snapshot.TradeDate, scope)
 	if err != nil {
 		server.internalError(response, err)
@@ -225,14 +222,36 @@ func (server *Server) limitUpTodayNetwork(response http.ResponseWriter, request 
 		}
 		historyDuration = time.Since(stageStarted)
 		stageStarted = time.Now()
-		if themeReader, ok := server.store.(limitup.ThemeReader); ok {
-			profiles, themeErr := themeReader.ReadThemeProfiles(request.Context(), historyFrom, historyAsOf, scope, nil)
+		// The accumulated label index is intentionally not truncated by the
+		// 365-day event window: a label first observed before historyFrom
+		// still establishes membership. The coverage metadata keeps the real
+		// observation window so the UI cannot present it as a full-market
+		// concept membership list.
+		if accumulatedReader, ok := server.store.(limitup.ThemeAccumulatedReader); ok {
+			themeReadAttempted = true
+			profiles, coverage, themeErr := accumulatedReader.ReadAccumulatedThemeProfiles(
+				request.Context(), historyAsOf, scope, nil,
+			)
 			if themeErr != nil {
-				server.internalError(response, themeErr)
-				return
+				server.logger.Warn("read accumulated theme profiles", "error", themeErr)
+				themeReadFailed = true
+			} else {
+				for _, profile := range profiles {
+					themeProfiles[profile.Code] = profile
+				}
+				themeCoverage = &coverage
 			}
-			for _, profile := range profiles {
-				themeProfiles[profile.Code] = profile
+		}
+		if len(themeProfiles) == 0 {
+			if themeReader, ok := server.store.(limitup.ThemeReader); ok {
+				profiles, themeErr := themeReader.ReadThemeProfiles(request.Context(), historyFrom, historyAsOf, scope, nil)
+				if themeErr != nil {
+					server.internalError(response, themeErr)
+					return
+				}
+				for _, profile := range profiles {
+					themeProfiles[profile.Code] = profile
+				}
 			}
 		}
 		themeDuration = time.Since(stageStarted)
@@ -240,6 +259,29 @@ func (server *Server) limitUpTodayNetwork(response http.ResponseWriter, request 
 	}
 	if reader, ok := server.store.(boardThemeFallbackReader); ok {
 		boardReader = reader
+	}
+	// The THS universe must describe the archived label index itself. Board
+	// fallbacks are added below and would otherwise inflate U with stocks that
+	// have no THS label at all. Scope is already part of accumulatedReader;
+	// label days and per-theme m use the same as-of cross-section.
+	thsUniverse := limitup.ThemeUniverseScope{ThemeMembership: map[string]int{}}
+	for _, profile := range themeProfiles {
+		hasTHSLabel := false
+		seen := make(map[string]struct{}, len(profile.Tags))
+		for _, tag := range profile.Tags {
+			if (tag.Source != "" && tag.Source != limitup.ThemeSourceTHS) || tag.Code == "" {
+				continue
+			}
+			if _, duplicate := seen[tag.Code]; duplicate {
+				continue
+			}
+			seen[tag.Code] = struct{}{}
+			hasTHSLabel = true
+			thsUniverse.ThemeMembership[tag.Code]++
+		}
+		if hasTHSLabel {
+			thsUniverse.Size++
+		}
 	}
 	loadBoardFallbacks := func(codes []string) bool {
 		if boardReader == nil || len(codes) == 0 {
@@ -288,44 +330,101 @@ func (server *Server) limitUpTodayNetwork(response http.ResponseWriter, request 
 	loadBoardFallbacks(fallbackCodes)
 	boardDuration = time.Since(stageStarted)
 	stageStarted = time.Now()
+	sealedTHS := 0
+	for _, code := range memberCodes {
+		profile, exists := themeProfiles[code]
+		if !exists {
+			continue
+		}
+		for _, tag := range profile.Tags {
+			if (tag.Source == "" || tag.Source == limitup.ThemeSourceTHS) && tag.Code != "" {
+				sealedTHS++
+				break
+			}
+		}
+	}
+	themeUniverse := limitup.ThemeUniverse{THS: thsUniverse, SealedTHS: &sealedTHS}
+	if boardStatsLoaded {
+		themeUniverse.Board = &limitup.ThemeUniverseScope{
+			Size: boardDocuments, ThemeMembership: boardCounts,
+		}
+		boardEligibilityKnown := false
+		if boardReader != nil && len(memberCodes) > 0 {
+			relations, boardErr := boardReader.StockBoardRelationsBatch(
+				request.Context(), memberCodes, snapshot.TradeDate,
+			)
+			if boardErr != nil {
+				server.logger.Warn("read all-sealed Eastmoney board eligibility", "error", boardErr)
+				boardEligibilityKnown = false
+			} else {
+				eligible := 0
+				memberships := make([]limitup.BoardMembership, 0, len(relations))
+				for _, relation := range relations {
+					memberships = append(memberships, limitup.BoardMembership{
+						StockCode: relation.StockCode, StockName: relation.StockName,
+						BoardCode: relation.BoardCode, BoardName: relation.BoardName,
+						BoardType: string(relation.BoardType), SourceOrder: relation.SourceOrder,
+					})
+				}
+				for _, code := range limitup.BoardEligibleStockCodes(
+					memberCodes, memberships, boardCounts, boardDocuments,
+				) {
+					if code != "" {
+						eligible++
+					}
+				}
+				themeUniverse.SealedBoard = &eligible
+				boardEligibilityKnown = true
+			}
+		} else if len(memberCodes) == 0 {
+			zero := 0
+			themeUniverse.SealedBoard = &zero
+			boardEligibilityKnown = true
+		}
+		if !boardEligibilityKnown {
+			// Do not let EvaluateTheme use a fallback-time member count as S.
+			themeUniverse.SealedBoard = nil
+		}
+	}
+	if len(themeProfiles) > 0 && thsUniverse.Size == 0 &&
+		(boardReader == nil || !boardStatsLoaded) {
+		writeError(response, http.StatusServiceUnavailable, "theme_scope_unavailable",
+			"题材标签只有局部候选集，没有同一 scope 的可识别全集；无法计算主线集中度")
+		return
+	}
 	input := limitup.TodayInput{
 		Snapshot: snapshot, History: history, HistoryFrom: historyFrom,
 		LookbackDays: days, MinOverlap: minOverlap, TopCores: top, CandidateLimit: candidates,
-		IncludeAllCandidates: true,
-		ThemeProfiles:        themeProfiles,
+		ThemeProfiles: themeProfiles,
+		ThemeUniverse: themeUniverse,
+	}
+	if dayMembershipReader, ok := server.store.(limitup.ThemeDayMembershipReader); ok {
+		input.ThemeDayMembership = dayMembershipReader
 	}
 	result, err := limitup.AnalyzeToday(request.Context(), input)
 	if err != nil {
 		server.limitUpError(response, err)
 		return
 	}
+	// Theme profiles come from the complete accumulated archive only. When
+	// that read fails, do not silently substitute the 365-day label window:
+	// that would change historical attribution while still looking complete.
+	if themeReadAttempted && themeReadFailed {
+		writeError(response, http.StatusServiceUnavailable, "theme_index_unavailable",
+			"累计涨停题材索引读取失败；无法在缺失历史标签时可靠排名")
+		return
+	}
+	if themeReadAttempted && themeCoverage == nil {
+		writeError(response, http.StatusServiceUnavailable, "theme_index_unavailable",
+			"累计涨停题材索引未返回完整覆盖")
+		return
+	}
 	analyzeDuration := time.Since(stageStarted)
 	stageStarted = time.Now()
-	liveQuoteStatus := "disabled"
-	liveDarkMoneyStatus := "disabled"
-	rankingStats := todayRankingStats{}
-	if server.limitUpQuotes != nil {
-		if len(result.Candidates) == 0 {
-			liveQuoteStatus = "empty"
-			liveDarkMoneyStatus = "empty"
-		} else {
-			result, rankingStats, err = server.rankTodayCandidates(request.Context(), input, result, historyAsOf, candidates)
-			if err != nil {
-				server.logger.Warn("rank today-core candidates", "error", err)
-				writeError(response, http.StatusServiceUnavailable, "candidate_data_unavailable", "盘中候选数据不完整，无法保证排序；请稍后重试")
-				return
-			}
-			liveQuoteStatus = "ready"
-			if result.LiveUnavailable {
-				liveQuoteStatus = "partial"
-			}
-			liveDarkMoneyStatus = rankingStats.DarkStatus
-		}
-	}
-	if !result.LiveCandidate && len(result.Candidates) > candidates {
-		result.Candidates = result.Candidates[:candidates]
-	}
+	result, liveQuoteStatus, quoteReadCount := server.attachTodayDisplayQuotes(request.Context(), result)
 	result.CandidateLimit = candidates
+	result.QuoteStatus = liveQuoteStatus
+	result.ThemeCoverage = themeCoverage
 	rankingDuration := time.Since(stageStarted)
 	server.logger.Info("today-network timings",
 		"snapshot_ms", snapshotDuration.Milliseconds(),
@@ -338,46 +437,21 @@ func (server *Server) limitUpTodayNetwork(response http.ResponseWriter, request 
 	writeJSON(response, http.StatusOK, envelope{Data: result, Meta: map[string]any{
 		"snapshot_only": true, "history_excludes_today": true,
 		"snapshot_fetched_at": snapshot.FetchedAt, "live_candidates": result.LiveCandidate,
-		"live_quote_status": liveQuoteStatus, "live_dark_money_status": liveDarkMoneyStatus,
-		"candidate_history_days":     limitup.TodayLiveHistoryWindowDays,
-		"candidate_static_count":     rankingStats.StaticCount,
-		"candidate_quote_read_count": rankingStats.QuoteReadCount,
-		"candidate_coarse_batches":   rankingStats.CoarseBatches,
-		"candidate_analyze_calls":    rankingStats.AnalyzeCalls,
-		"dark_money_pool_count":      rankingStats.DarkPoolCount,
-		"dark_money_requested_count": rankingStats.DarkRequestedCount,
-		"dark_money_available_count": rankingStats.DarkAvailableCount,
+		"live_quote_status":          liveQuoteStatus,
+		"live_dark_money_status":     "disabled",
+		"score_version":              result.ScoreVersion,
+		"rank_basis":                 result.RankBasis,
+		"quote_status":               result.QuoteStatus,
+		"quote_fetched_at":           result.QuoteFetchedAt,
+		"quote_provider":             result.QuoteProvider,
+		"theme_as_of":                historyAsOf,
+		"theme_coverage":             result.ThemeCoverage,
+		"common_limit_up_days":       result.CommonLimitUpDays,
+		"candidate_quote_read_count": quoteReadCount,
+		"dark_money_requested_count": result.DarkMoneyRequestedCount,
 	}})
 }
 
-func todayCandidateQuoteCodes(result limitup.TodayNetwork) []string {
-	seen := make(map[string]struct{}, len(result.Candidates))
-	codes := make([]string, 0, len(result.Candidates))
-	add := func(code string) {
-		if code == "" {
-			return
-		}
-		if _, duplicate := seen[code]; duplicate {
-			return
-		}
-		seen[code] = struct{}{}
-		codes = append(codes, code)
-	}
-	for _, candidate := range result.Candidates {
-		add(candidate.Code)
-	}
-	for _, group := range result.MainlineCandidates {
-		for _, candidate := range group.Candidates {
-			add(candidate.Code)
-		}
-	}
-	sort.Strings(codes)
-	return codes
-}
-
-// todayCandidateUniverse returns a cheap superset of the stocks that can enter
-// AnalyzeToday's candidate graph. Loading Eastmoney fallback labels for this
-// set before the single graph build avoids a second full graph pass.
 func todayCandidateUniverse(
 	snapshot limitup.IntradaySnapshot,
 	history limitup.Dataset,

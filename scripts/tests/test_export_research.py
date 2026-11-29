@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from fixtures import SCRIPTS, add_day, add_label, create_database
+from fixtures import SCRIPTS, add_day, add_label, add_unsealed_label, create_database
 
 spec = importlib.util.spec_from_file_location("export_research", SCRIPTS / "export_research.py")
 exporter = importlib.util.module_from_spec(spec)
@@ -87,11 +87,83 @@ class ExportTests(unittest.TestCase):
     def test_stale_source_digest_and_missing_backfill_are_excluded(self):
         with closing(sqlite3.connect(self.database)) as db, db:
             add_day(db, "2026-09-03")
-            db.execute("UPDATE daily_feature_set SET source_revisions_json=replace(source_revisions_json, 'hash-2026-09-01', 'old-hash') WHERE trade_date='2026-09-03'")
+            db.execute("UPDATE daily_feature_set SET source_revisions_json=replace(source_revisions_json, 'hash-2026-09-03', 'old-hash') WHERE trade_date='2026-09-03'")
             add_day(db, "2026-09-04")
             add_day(db, "2026-09-02")
         exporter.export_bundle(self.args)
         self.assertEqual([row["trade_date"] for row in self.rows("revisions")], ["2026-09-01", "2026-09-02"])
+
+    def test_unqualified_price_changes_are_excluded_unless_requested(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            add_day(db, "2026-09-02")
+            add_label(db, "2026-09-01", "2026-09-02", label_status="unqualified_raw_close")
+        exporter.export_bundle(self.args)
+        self.assertEqual(self.rows("future_labels"), [])
+        self.assertEqual(self.manifest()["label_target_revisions"], [])
+        self.assertFalse(self.manifest()["labels"]["training_ready"])
+        self.args.output = self.root / "diagnostic-output"
+        self.args.include_unqualified_labels = True
+        exporter.export_bundle(self.args)
+        self.assertEqual(len(self.rows("future_labels")), 1)
+        self.assertEqual(self.rows("future_labels")[0]["label_status"], "unqualified_raw_close")
+        self.assertTrue(self.manifest()["labels"]["include_unqualified"])
+        self.assertEqual(self.manifest()["labels"]["diagnostic_extrema_basis"], "daily_closes_only")
+
+    def test_unsealed_diagnostic_target_requires_opt_in(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            add_day(db, "2026-09-02", sealed=False)
+            add_unsealed_label(db, "2026-09-01", "2026-09-02")
+        exporter.export_bundle(self.args)
+        self.assertEqual(self.rows("future_labels"), [])
+        self.assertNotIn("future_labels_diagnostic_unsealed", self.manifest()["datasets"])
+        self.args.output = self.root / "diagnostic-output"
+        self.args.include_unqualified_labels = True
+        exporter.export_bundle(self.args)
+        rows = self.rows("future_labels_diagnostic_unsealed")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target_revision_id"], "")
+        self.assertEqual(rows[0]["label_status"], "unqualified_raw_close_unsealed_target")
+
+    def test_exchange_holiday_gap_uses_saved_calendar_evidence(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            add_day(db, "2026-09-03", calendar_dates=["2026-09-03", "2026-09-01", "2026-08-31"])
+        exporter.export_bundle(self.args)
+        self.assertEqual([row["trade_date"] for row in self.rows("revisions")], ["2026-09-01", "2026-09-03"])
+        sets = self.rows("daily_feature_sets")
+        self.assertEqual(json.loads(sets[1]["calendar_window_json"]), ["2026-09-03", "2026-09-01", "2026-08-31"])
+
+    def test_backfill_extending_a_broken_window_requires_new_features(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            add_day(db, "2026-09-03")  # Recorded window stops at the missing Sep 2.
+            add_day(db, "2026-09-02")  # Backfill appears without rebuilding Sep 3.
+        exporter.export_bundle(self.args)
+        self.assertEqual([row["trade_date"] for row in self.rows("revisions")], ["2026-09-01", "2026-09-02"])
+        self.assertEqual(self.manifest()["excluded_dates"], ["2026-09-03"])
+
+    def test_absent_calendar_evidence_cannot_be_guessed(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE daily_feature_set SET calendar_window_json='[]'")
+        with self.assertRaises(SystemExit):
+            exporter.export_bundle(self.args)
+        self.assertFalse(self.args.output.exists())
+
+    def test_legacy_evidence_is_exported_only_with_diagnostic_opt_in(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""CREATE TABLE future_return_label_legacy AS
+                SELECT *, 'future-returns-v1' AS label_version FROM future_return_label WHERE 0""")
+            db.execute("""INSERT INTO future_return_label_legacy VALUES
+                ('old-signal','old-target','2026-09-01','2026-09-02',1,'stock','000001',-0.5,
+                 'legacy_unqualified','future-returns-v1')""")
+        exporter.export_bundle(self.args)
+        self.assertNotIn("future_labels_legacy", self.manifest()["datasets"])
+        self.args.include_unqualified_labels = True
+        self.args.output = self.root / "diagnostic-output"
+        exporter.export_bundle(self.args)
+        legacy = self.rows("future_labels_legacy")
+        self.assertEqual(legacy[0]["signal_revision_id"], "old-signal")
+        self.assertEqual(legacy[0]["return_rate"], "-0.5")
+        self.assertEqual(legacy[0]["label_status"], "legacy_unqualified")
+        self.assertEqual(self.rows("future_labels"), [])
 
     def test_nonempty_output_is_untouched(self):
         self.args.output.mkdir()
@@ -156,7 +228,7 @@ class ExportTests(unittest.TestCase):
 
         with mock.patch.object(exporter, "export_csv", side_effect=export_then_write):
             exporter.export_bundle(self.args)
-        for name in exporter.DATASETS:
+        for name in self.manifest()["datasets"]:
             parquet = pq.read_table(self.args.output / (name + ".parquet")).to_pylist()
             as_csv = [{key: "" if value is None else str(value) for key, value in row.items()} for row in parquet]
             self.assertEqual(self.rows(name), as_csv, name)

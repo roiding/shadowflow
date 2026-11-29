@@ -33,6 +33,13 @@ type RangePatchReport struct {
 	IncompleteDates []string `json:"incomplete_dates"`
 }
 
+// CollectWeeklyStockKlineRange exposes a small, supplier-neutral result to
+// the scheduler. The full report remains available to the operator CLI.
+func (s *Service) CollectWeeklyStockKlineRange(ctx context.Context, from, to time.Time) (int, []string, error) {
+	report, err := s.CollectStockKlineRangePatch(ctx, from, to)
+	return report.FailedStocks, report.IncompleteDates, err
+}
+
 // CollectStockKlineRangePatch backfills every missing 5-minute kline in
 // [from,to] by fetching each stock ONCE for the whole range and writing the
 // returned bars straight into the archive. Bars arrive marked

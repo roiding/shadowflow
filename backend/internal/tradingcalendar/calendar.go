@@ -29,6 +29,7 @@ type Calendar struct {
 	mu           sync.RWMutex
 	holiday      map[string]struct{}
 	workday      map[string]struct{}
+	coveredYears map[string]struct{}
 	validThrough string
 	updatedAt    string
 	source       string
@@ -37,6 +38,7 @@ type Calendar struct {
 type fileData struct {
 	Holidays     []string `json:"holidays"`
 	Workdays     []string `json:"workdays"`
+	CoveredYears []int    `json:"covered_years"`
 	ValidThrough string   `json:"valid_through,omitempty"`
 	UpdatedAt    string   `json:"updated_at,omitempty"`
 	Source       string   `json:"source,omitempty"`
@@ -48,6 +50,20 @@ type Coverage struct {
 	Source        string `json:"source,omitempty"`
 	DaysRemaining int    `json:"days_remaining"`
 	Expired       bool   `json:"expired"`
+}
+
+// NewCalendar builds an explicit calendar from holiday and workday lists.
+// Dates within each declared annual schedule follow the exchange weekday
+// rule. The adjustment years and valid_through year declare coverage; missing
+// years between them are not inferred.
+func NewCalendar(holidays, workdays []string, validThrough string) (*Calendar, error) {
+	data := fileData{Holidays: holidays, Workdays: workdays, ValidThrough: validThrough}
+	if err := validateFileData(data); err != nil {
+		return nil, err
+	}
+	calendar := &Calendar{holiday: make(map[string]struct{}, len(holidays)), workday: make(map[string]struct{}, len(workdays))}
+	calendar.replace(data)
+	return calendar, nil
 }
 
 func Load(path string) (*Calendar, error) {
@@ -83,6 +99,11 @@ func load(path string, allowMissing bool) (*Calendar, error) {
 }
 
 func validateFileData(data fileData) error {
+	for _, year := range data.CoveredYears {
+		if year < 1 || year > 9999 {
+			return fmt.Errorf("invalid covered year %d", year)
+		}
+	}
 	holidays := make(map[string]struct{}, len(data.Holidays))
 	for _, value := range data.Holidays {
 		if err := validateDate(value); err != nil {
@@ -130,8 +151,31 @@ func (c *Calendar) replace(data fileData) {
 	}
 	c.mu.Lock()
 	c.holiday, c.workday = holiday, workday
+	c.coveredYears = annualCoverage(data)
 	c.validThrough, c.updatedAt, c.source = data.ValidThrough, data.UpdatedAt, data.Source
 	c.mu.Unlock()
+}
+
+func annualCoverage(data fileData) map[string]struct{} {
+	years := make(map[string]struct{})
+	if data.CoveredYears != nil {
+		for _, year := range data.CoveredYears {
+			years[fmt.Sprintf("%04d", year)] = struct{}{}
+		}
+		return years
+	}
+	// Older files did not persist imported years. Keep their explicitly
+	// listed years and terminal schedule year, without filling any gaps.
+	for _, date := range data.Holidays {
+		years[date[:4]] = struct{}{}
+	}
+	for _, date := range data.Workdays {
+		years[date[:4]] = struct{}{}
+	}
+	if data.ValidThrough != "" {
+		years[data.ValidThrough[:4]] = struct{}{}
+	}
+	return years
 }
 
 func (c *Calendar) IsTradingDay(date time.Time) bool {
@@ -147,6 +191,18 @@ func (c *Calendar) IsTradingDay(date time.Time) bool {
 	return date.Weekday() >= time.Monday && date.Weekday() <= time.Friday
 }
 
+// Covers requires a declared annual schedule and a date <= valid_through.
+// Missing intermediate years cannot inherit coverage from the endpoints.
+func (c *Calendar) Covers(date string) bool {
+	if validateDate(date) != nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, covered := c.coveredYears[date[:4]]
+	return covered && c.validThrough != "" && date <= c.validThrough
+}
+
 func (c *Calendar) PreviousTradingDay(date time.Time) time.Time {
 	day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location()).AddDate(0, 0, -1)
 	// A corrupted or hand-edited calendar file could mark long stretches as
@@ -160,6 +216,7 @@ func (c *Calendar) PreviousTradingDay(date time.Time) time.Time {
 func (c *Calendar) Coverage(now time.Time) Coverage {
 	c.mu.RLock()
 	validThrough, updatedAt, source := c.validThrough, c.updatedAt, c.source
+	_, covered := c.coveredYears[now.Format("2006")]
 	c.mu.RUnlock()
 	result := Coverage{ValidThrough: validThrough, UpdatedAt: updatedAt, Source: source}
 	if validThrough == "" {
@@ -173,7 +230,7 @@ func (c *Calendar) Coverage(now time.Time) Coverage {
 	}
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	result.DaysRemaining = int(valid.Sub(today).Hours() / 24)
-	result.Expired = result.DaysRemaining < 0
+	result.Expired = result.DaysRemaining < 0 || !covered
 	return result
 }
 
@@ -182,7 +239,7 @@ func (c *Calendar) RefreshIfNeeded(ctx context.Context, client *http.Client, pat
 		leadDays = 45
 	}
 	coverage := c.Coverage(now)
-	if coverage.ValidThrough != "" && coverage.DaysRemaining >= leadDays {
+	if !coverage.Expired && coverage.DaysRemaining >= leadDays {
 		return false, nil
 	}
 	// Derive the target year from the current coverage: once this year's
@@ -191,7 +248,7 @@ func (c *Calendar) RefreshIfNeeded(ctx context.Context, client *http.Client, pat
 	// refresh from mid-November until December re-download the already-known
 	// current year and rewrite the file daily without extending coverage.
 	year := now.Year()
-	if coverage.ValidThrough != "" {
+	if !coverage.Expired && coverage.ValidThrough != "" {
 		if valid, err := time.Parse("2006-01-02", coverage.ValidThrough); err == nil && valid.Year() >= year {
 			year = valid.Year() + 1
 		}
@@ -232,14 +289,24 @@ func (c *Calendar) mergedWith(fetched fileData, year int) fileData {
 		}
 	}
 	validThrough := c.validThrough
+	coveredYears := make([]int, 0, len(c.coveredYears)+1)
+	for value := range c.coveredYears {
+		var coveredYear int
+		_, _ = fmt.Sscanf(value, "%d", &coveredYear)
+		if coveredYear != year {
+			coveredYears = append(coveredYears, coveredYear)
+		}
+	}
 	c.mu.RUnlock()
 	holidays = append(holidays, fetched.Holidays...)
 	sort.Strings(holidays)
 	sort.Strings(workdays)
+	coveredYears = append(coveredYears, year)
+	sort.Ints(coveredYears)
 	if fetched.ValidThrough > validThrough {
 		validThrough = fetched.ValidThrough
 	}
-	return fileData{Holidays: holidays, Workdays: workdays, ValidThrough: validThrough,
+	return fileData{Holidays: holidays, Workdays: workdays, CoveredYears: coveredYears, ValidThrough: validThrough,
 		UpdatedAt: fetched.UpdatedAt, Source: fetched.Source}
 }
 
@@ -272,6 +339,7 @@ func fetchAnnualSchedule(ctx context.Context, client *http.Client, sourceURL str
 	}
 	return fileData{
 		Holidays: holidays, Workdays: []string{},
+		CoveredYears: []int{year},
 		ValidThrough: fmt.Sprintf("%04d-12-31", year),
 		UpdatedAt:    now.UTC().Format(time.RFC3339), Source: sourceURL,
 	}, nil

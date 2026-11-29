@@ -21,6 +21,7 @@ type Config struct {
 	PageSize                int
 	RequestTimeout          time.Duration
 	StaticDir               string
+	StorageArchiveScript    string
 	SchedulerEnabled        bool
 	LimitUpArchiveEnabled   bool
 	LimitUpScope            string
@@ -36,6 +37,7 @@ type Config struct {
 	// drags unrelated collection lanes down with it.
 	SchedulerDisabledKinds  []string
 	AllowMissingQuotes      bool
+	BarkURL                 string
 	SuccessRunRetentionDays int
 	FailureRunRetentionDays int
 	APIToken                string
@@ -112,6 +114,10 @@ func Load() (Config, error) {
 	allowMissingQuotes, err := envBool("SHADOWFLOW_ALLOW_MISSING_QUOTES", false)
 	if err != nil {
 		return Config{}, err
+	}
+	barkURL := strings.TrimSpace(os.Getenv("SHADOWFLOW_BARK_URL"))
+	if barkURL != "" && !strings.HasPrefix(barkURL, "https://") && !strings.HasPrefix(barkURL, "http://") {
+		return Config{}, fmt.Errorf("SHADOWFLOW_BARK_URL must be an HTTP(S) URL")
 	}
 	calendarAutoUpdate, err := envBool("SHADOWFLOW_CALENDAR_AUTO_UPDATE", true)
 	if err != nil {
@@ -255,6 +261,7 @@ func Load() (Config, error) {
 		PageSize:                pageSize,
 		RequestTimeout:          time.Duration(timeoutSeconds) * time.Second,
 		StaticDir:               os.Getenv("SHADOWFLOW_STATIC_DIR"),
+		StorageArchiveScript:    strings.TrimSpace(os.Getenv("SHADOWFLOW_STORAGE_ARCHIVE_SCRIPT")),
 		SchedulerEnabled:        schedulerEnabled,
 		LimitUpArchiveEnabled:   limitUpArchiveEnabled,
 		LimitUpScope:            limitUpScope,
@@ -267,6 +274,7 @@ func Load() (Config, error) {
 		THSChromeArgs:           thsChromeArgs,
 		SchedulerDisabledKinds:  envList("SHADOWFLOW_SCHEDULER_DISABLED_KINDS", nil),
 		AllowMissingQuotes:      allowMissingQuotes,
+		BarkURL:                 barkURL,
 		SuccessRunRetentionDays: successRetentionDays,
 		FailureRunRetentionDays: failureRetentionDays,
 		APIToken:                strings.TrimSpace(os.Getenv("SHADOWFLOW_API_TOKEN")),

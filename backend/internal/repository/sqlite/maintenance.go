@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/roiding/shadowflow/internal/limitup"
 	"github.com/roiding/shadowflow/internal/repository"
 )
 
@@ -68,11 +69,13 @@ OR (status!='success' AND coalesce(finished_at,started_at)<?)`, successCutoff, f
 	}
 	// Staged relations are only removed by a successful apply or an orderly
 	// failure; a crashed sync leaves its rows behind forever (Open cleans them
-	// too, but a long-running server never reopens the store). The 09:15
-	// relations job may be live while maintenance runs at 09:05 after a slow
-	// start, so rows of a currently running sync are kept.
+	// too, but a long-running server never reopens the store). Retain the
+	// stages of live attempts; durable same-day checkpoints are independent.
 	if _, err = execDeleted(ctx, tx, `DELETE FROM stock_board_relation_stage
 WHERE run_id NOT IN (SELECT run_id FROM relation_sync_run WHERE status='running')`); err != nil {
+		return result, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM relation_scan_checkpoint WHERE trade_date<?`, at.In(limitup.Shanghai()).Format("2006-01-02")); err != nil {
 		return result, err
 	}
 	if result.ScheduledJobsDeleted, err = execDeleted(ctx, tx, `DELETE FROM scheduled_job

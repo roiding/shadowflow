@@ -51,7 +51,7 @@ test('hint supports hover, keyboard focus, pinned tap and escape', () => {
   assert.ok(metricHintSource.includes('role="tooltip"'))
 })
 
-test('today core explains its score and historical relationship metrics', () => {
+test('today core explains its v2 score and historical relationship metrics', () => {
   for (const label of [
     '核心度',
     '共同封板',
@@ -63,28 +63,25 @@ test('today core explains its score and historical relationship metrics', () => 
     '热度折算共现',
     '样本充分度',
     '实时多主线',
-    '多主线共振',
+    '方向证据',
     '外溢综合分',
-    '盘中确认',
-    '风险扣分',
-    '历史特异性',
+    '行情展示',
+    '风险提示',
+    '去重共同涨停日',
   ]) {
     assert.ok(todayCoreSource.includes(`<MetricHint label="${label}"`), `missing today-core hint for ${label}`)
   }
   assert.ok(todayCoreSource.includes('封板质量 ='))
-  assert.ok(todayCoreSource.includes('炸板按半个封板损失'))
-  assert.ok(todayCoreSource.includes('没有有效历史标签时，使用本地东财概念/行业关系兜底'))
+  assert.ok(todayCoreSource.includes('M = n/(n+3)'))
+  assert.ok(todayCoreSource.includes('不再除以本次最强主线'))
+  assert.ok(todayCoreSource.includes('K / (K + 5)'))
+  assert.ok(todayCoreSource.includes('每条成员边至少要有两个共同日'))
+  assert.ok(todayCoreSource.includes('同一只封板成员即使带多个标签，也只对候选提供最强的一份证据'))
+  assert.ok(todayCoreSource.includes('不改变名次'))
+  assert.ok(todayCoreSource.includes('暗盘不自动请求'))
+  assert.ok(todayCoreSource.includes('非全市场成员全集'))
   assert.ok(!todayCoreSource.includes('近期度'))
-  assert.ok(!todayCoreSource.includes('涨幅进度 55%'))
-  assert.ok(!todayCoreSource.includes('触板另加 8%'))
-  assert.ok(todayCoreSource.includes('盘中确认扣 20%'))
-  assert.ok(todayCoreSource.includes('启动承接 30% + 剩余空间 20%'))
-  assert.ok(todayCoreSource.includes('换手自身历史分位 15%'))
-  assert.ok(todayCoreSource.includes('暗盘资金自身历史分位 15%'))
-  assert.ok(todayCoreSource.includes('只对仍可能进入前 N 的少量候选请求一次暗盘资金'))
-  assert.ok(todayCoreSource.includes('量比 10%'))
-  assert.ok(todayCoreSource.includes('自身历史分位'))
-  assert.ok(!todayCoreSource.includes('横截面分位'))
+  assert.ok(!todayCoreSource.includes('按理论上界分批读取'))
   assert.ok(todayCoreSource.includes('统一候选结果'))
   assert.ok(todayCoreSource.includes('不再按主线重复列表'))
   assert.ok(!todayCoreSource.includes('多主线备选'))

@@ -156,35 +156,48 @@ type themePenalty struct {
 }
 
 // ComputeThemeMainline finds themes shared by at least two currently sealed
-// members. Unclassified buckets are excluded, and themes carried by many
-// stocks receive a smaller IDF weight so the result does not collapse into a
-// few ubiquitous labels. Broken and limit-down members are separate live
-// evidence: they reduce the theme's seal quality without changing its sealed
-// membership.
+// members and scores each direction on a fixed range:
+//
+//	M = n/(n+3) · max(0,(n−e)/(n+e)) · n/(n+0.5b+d) · freshness
+//
+// e = S·m/U inside the labeled universe that shares the theme's source. The
+// strength is never divided by the strongest direction of the same snapshot:
+// a single weak or decaying mainline keeps its absolute weakness instead of
+// being renormalised back to one. Unclassified buckets are excluded. Broken
+// and limit-down members are separate live evidence: they reduce the theme's
+// seal quality without changing its sealed membership.
 func ComputeThemeMainline(
 	members []TodayMember,
 	profiles map[string]ThemeStockProfile,
 	asOf time.Time,
 	brokenEvents []Event,
 	downEvents []Event,
+	universe ThemeUniverse,
 ) []ThemeCluster {
 	if len(members) == 0 || len(profiles) == 0 {
 		return []ThemeCluster{}
 	}
-	type aggregate struct {
-		code        string
-		name        string
-		memberCodes map[string]struct{}
-		sources     map[string]struct{}
-		weight      float64
-		lastSealAt  *time.Time
-		penalty     *themePenalty
-		brokenCount int
-		downCount   int
-		freshness   float64
-		sealQuality float64
+	type sourceScopedTheme struct {
+		source string
+		code   string
 	}
-	documentFrequency := themeDocumentFrequency(profiles)
+	type aggregate struct {
+		code                   string
+		name                   string
+		memberCodes            map[string]struct{}
+		sources                map[string]struct{}
+		weight                 float64
+		lastSealAt             *time.Time
+		penalty                *themePenalty
+		brokenCount            int
+		downCount              int
+		freshness              float64
+		sealQuality            float64
+		expected               *float64
+		concentration          *float64
+		concentrationAvailable bool
+		concentrationSource    string
+	}
 	sealedCodes := make(map[string]struct{}, len(members))
 	for _, member := range members {
 		sealedCodes[member.Code] = struct{}{}
@@ -196,12 +209,14 @@ func ComputeThemeMainline(
 		if !exists {
 			continue
 		}
-		seen := make(map[string]struct{}, len(profile.Tags))
+		seen := make(map[sourceScopedTheme]struct{}, len(profile.Tags))
 		for _, tag := range normaliseThemeTags(profile.Tags) {
-			if _, duplicate := seen[tag.Code]; duplicate {
+			source := themeUniverseSource(tag)
+			scoped := sourceScopedTheme{source: source, code: tag.Code}
+			if _, duplicate := seen[scoped]; duplicate {
 				continue
 			}
-			seen[tag.Code] = struct{}{}
+			seen[scoped] = struct{}{}
 			item := byTheme[tag.Code]
 			if item == nil {
 				item = &aggregate{
@@ -213,12 +228,10 @@ func ComputeThemeMainline(
 				byTheme[tag.Code] = item
 			}
 			item.memberCodes[member.Code] = struct{}{}
-			source := tag.Source
-			if source == "" {
-				source = ThemeSourceTHS
-			}
 			item.sources[source] = struct{}{}
-			item.weight += (1 + member.CoreScore/100) * themeTagWeight(tag, documentFrequency, len(profiles))
+			if item.concentrationSource == "" {
+				item.concentrationSource = source
+			}
 			lastSealAt := member.LastLimitAt
 			if lastSealAt == nil {
 				lastSealAt = member.FirstLimitAt
@@ -233,14 +246,14 @@ func ComputeThemeMainline(
 	for _, item := range byTheme {
 		// A label carried by only one sealed stock is not a shared theme,
 		// even when that stock is the strongest stock in the pool.
-		if len(item.memberCodes) >= 2 {
-			list = append(list, *item)
+		if len(item.memberCodes) < 2 {
+			continue
 		}
+		list = append(list, *item)
 	}
 	if len(list) == 0 {
 		return []ThemeCluster{}
 	}
-	maxWeight := 0.0
 	for index := range list {
 		if list[index].penalty != nil {
 			list[index].downCount = len(list[index].penalty.downCodes)
@@ -256,12 +269,45 @@ func ComputeThemeMainline(
 		list[index].sealQuality = themeSealQuality(
 			len(list[index].memberCodes), list[index].brokenCount, list[index].downCount,
 		)
-		list[index].weight *= list[index].freshness
-		list[index].weight *= list[index].sealQuality
-		maxWeight = math.Max(maxWeight, list[index].weight)
-	}
-	if maxWeight <= 0 {
-		maxWeight = 1
+		memberCount := float64(len(list[index].memberCodes))
+		strength := memberCount / (memberCount + 3)
+		source := list[index].concentrationSource
+		if len(list[index].sources) != 1 || source == "" {
+			source = ""
+		}
+		sealedEligible := 0
+		eligibleKnown := false
+		if source == ThemeSourceTHS && universe.SealedTHS != nil {
+			sealedEligible = *universe.SealedTHS
+			eligibleKnown = true
+		} else if source != "" && universe.SealedBoard != nil {
+			sealedEligible = *universe.SealedBoard
+			eligibleKnown = true
+		}
+		expected, concentration, available := (*float64)(nil), (*float64)(nil), false
+		if eligibleKnown {
+			expected, concentration, available = themeConcentrationForSource(
+				list[index].code, memberCount, sealedEligible, source, themeUniverseScope(universe, source),
+			)
+		}
+		if source != "" && !eligibleKnown {
+			expected, concentration, available = nil, nil, false
+		} else if source != "" && sealedEligible == 0 {
+			zero := 0.0
+			expected, concentration, available = &zero, &zero, true
+		}
+		if len(list[index].sources) > 1 {
+			expected, concentration, available = nil, nil, false
+		}
+		list[index].expected = expected
+		list[index].concentration = concentration
+		list[index].concentrationAvailable = available
+		if available {
+			strength *= *concentration
+		}
+		strength *= list[index].sealQuality
+		strength *= list[index].freshness
+		list[index].weight = clamp01(strength)
 	}
 	sort.Slice(list, func(left, right int) bool {
 		if list[left].weight != list[right].weight {
@@ -272,9 +318,6 @@ func ComputeThemeMainline(
 		}
 		return list[left].code < list[right].code
 	})
-	if len(list) > 12 {
-		list = list[:12]
-	}
 	result := make([]ThemeCluster, 0, len(list))
 	for _, item := range list {
 		memberCodes := make([]string, 0, len(item.memberCodes))
@@ -284,13 +327,78 @@ func ComputeThemeMainline(
 		sort.Strings(memberCodes)
 		result = append(result, ThemeCluster{
 			Code: item.code, Name: item.name, MemberCount: len(memberCodes),
-			Weight: item.weight / maxWeight, Sources: sortedThemeSources(item.sources),
+			Weight: item.weight, Sources: sortedThemeSources(item.sources),
 			Freshness: item.freshness, SealQuality: item.sealQuality,
-			LastSealAt: item.lastSealAt, BrokenCount: item.brokenCount, DownCount: item.downCount,
+			ExpectedSealCount: item.expected, Concentration: item.concentration,
+			ConcentrationAvailable: item.concentrationAvailable,
+			LastSealAt:             item.lastSealAt, BrokenCount: item.brokenCount, DownCount: item.downCount,
 			MemberCodes: memberCodes,
 		})
 	}
 	return result
+}
+
+// themeConcentration evaluates (n−e)/(n+e) with e = S·m/U on the labeled
+// universe that shares the theme's source family. THS labels and Eastmoney
+// board fallbacks keep separate universes so U, m and S always belong to the
+// same cross-section. ok=false means the concentration term could not be
+// evaluated honestly; callers must disclose that instead of inventing a value.
+func themeConcentration(
+	themeCode string, sealedCount float64, sealedEligible int, universe ThemeUniverse,
+) (expected *float64, concentration *float64, ok bool) {
+	if universe.Board != nil {
+		if expected, concentration, ok := themeConcentrationForSource(
+			themeCode, sealedCount, sealedEligible, ThemeSourceEastmoneyConcept, *universe.Board,
+		); ok {
+			return expected, concentration, ok
+		}
+		if expected, concentration, ok := themeConcentrationForSource(
+			themeCode, sealedCount, sealedEligible, ThemeSourceEastmoneyIndustry, *universe.Board,
+		); ok {
+			return expected, concentration, ok
+		}
+	}
+	return themeConcentrationForSource(themeCode, sealedCount, sealedEligible, ThemeSourceTHS, universe.THS)
+}
+
+func themeUniverseScope(universe ThemeUniverse, source string) ThemeUniverseScope {
+	if source == ThemeSourceEastmoneyConcept || source == ThemeSourceEastmoneyIndustry {
+		if universe.Board != nil {
+			return *universe.Board
+		}
+		return ThemeUniverseScope{}
+	}
+	return universe.THS
+}
+
+func themeUniverseSource(tag ThemeTag) string {
+	switch tag.Source {
+	case "", ThemeSourceTHS:
+		return ThemeSourceTHS
+	case ThemeSourceEastmoneyConcept, ThemeSourceEastmoneyIndustry:
+		return tag.Source
+	default:
+		return tag.Source
+	}
+}
+
+func themeConcentrationForSource(
+	themeCode string, sealedCount float64, sealedLabeled int, source string, scope ThemeUniverseScope,
+) (*float64, *float64, bool) {
+	if source == "" || scope.Size <= 0 {
+		return nil, nil, false
+	}
+	membership, exists := scope.ThemeMembership[themeCode]
+	if !exists {
+		return nil, nil, false
+	}
+	expectedCount := float64(sealedLabeled) * float64(membership) / float64(scope.Size)
+	if expectedCount < 0 {
+		expectedCount = 0
+	}
+	value := (sealedCount - expectedCount) / (sealedCount + expectedCount)
+	concentrationValue := clamp01(value)
+	return &expectedCount, &concentrationValue, true
 }
 
 func sortedThemeSources(sources map[string]struct{}) []string {
@@ -475,17 +583,18 @@ func topThemeTags(tags []ThemeTag, limit int) []ThemeTag {
 	return result
 }
 
+func todayMaxFit(fits []themeFit) float64 {
+	maximum := 0.0
+	for _, fit := range fits {
+		maximum = math.Max(maximum, fit.Fit)
+	}
+	return maximum
+}
+
 type themeFit struct {
 	Cluster ThemeCluster
 	Tag     ThemeTag
 	Fit     float64
-}
-
-func themeTagEvidence(tag ThemeTag) float64 {
-	occurrences := math.Max(0, float64(tag.Occurrences))
-	recent := math.Max(0, float64(tag.RecentOccurrences))
-	evidence := occurrences + recent
-	return evidence / (evidence + 2)
 }
 
 func candidateThemeFits(tags []ThemeTag, mainline []ThemeCluster) []themeFit {
@@ -508,7 +617,10 @@ func candidateThemeFits(tags []ThemeTag, mainline []ThemeCluster) []themeFit {
 			continue
 		}
 		seen[tag.Code] = struct{}{}
-		fit := clamp01(cluster.Weight * themeTagEvidence(tag))
+		// Fit carries the direction strength M. The label's historical
+		// frequency must not scale membership: one archived attribution
+		// establishes the same membership as twenty.
+		fit := clamp01(cluster.Weight)
 		if fit <= 0 {
 			continue
 		}
@@ -526,20 +638,6 @@ func candidateThemeFits(tags []ThemeTag, mainline []ThemeCluster) []themeFit {
 	return fits
 }
 
-func themeFitScore(fits []themeFit) float64 {
-	if len(fits) == 0 {
-		return 0
-	}
-	// Noisy-OR treats every matched mainline as an independent piece of
-	// evidence. A second and third direction increase resonance with
-	// diminishing returns instead of being forced into a fixed 80/20 split.
-	remaining := 1.0
-	for _, fit := range fits {
-		remaining *= 1 - clamp01(fit.Fit)
-	}
-	return clamp01(1 - remaining)
-}
-
 func themeTagsFromFits(fits []themeFit, limit int) []ThemeTag {
 	if limit <= 0 {
 		limit = len(fits)
@@ -552,11 +650,6 @@ func themeTagsFromFits(fits []themeFit, limit int) []ThemeTag {
 		tags = append(tags, fit.Tag)
 	}
 	return tags
-}
-
-func themeMatchScore(tags []ThemeTag, mainline []ThemeCluster) (float64, []ThemeTag) {
-	fits := candidateThemeFits(tags, mainline)
-	return themeFitScore(fits), themeTagsFromFits(fits, 5)
 }
 
 // applyTodayThemeProfiles blends the historical THS cluster score into the
@@ -577,17 +670,16 @@ func applyTodayThemeProfiles(
 	for index := range candidates {
 		byCode[candidates[index].Code] = index
 		profile, exists := profiles[candidates[index].Code]
-		fits, themeScore, matched := []themeFit{}, 0.0, []ThemeTag{}
+		fits, matched := []themeFit{}, []ThemeTag{}
 		if exists {
 			fits = candidateThemeFits(profile.Tags, mainline)
-			themeScore = themeFitScore(fits)
 			matched = themeTagsFromFits(fits, 5)
 			if len(matched) == 0 {
 				matched = topThemeTags(profile.Tags, 3)
 			}
 		}
 		candidates[index].themeFits = fits
-		candidates[index].ThemeScore = themeScore
+		candidates[index].ThemeScore = todayMaxFit(fits)
 		candidates[index].ThemeTags = matched
 	}
 	for code, profile := range profiles {
@@ -598,9 +690,8 @@ func applyTodayThemeProfiles(
 			continue
 		}
 		fits := candidateThemeFits(profile.Tags, mainline)
-		themeScore := themeFitScore(fits)
 		matched := themeTagsFromFits(fits, 5)
-		if themeScore <= 0 || len(matched) == 0 {
+		if len(fits) == 0 || len(matched) == 0 {
 			continue
 		}
 		sealDays := len(allSealDates[code])
@@ -620,7 +711,7 @@ func applyTodayThemeProfiles(
 			SealDays:     sealDays,
 			TouchDays:    touchDays,
 			LastSealDate: lastSealDate[code],
-			ThemeScore:   themeScore, ThemeTags: matched,
+			ThemeScore:   todayMaxFit(fits), ThemeTags: matched,
 			themeFits: fits,
 			Themes:    []ThemeRef{}, TopLinks: []CandidateLink{},
 			EffectiveLinks: len(links),

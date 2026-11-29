@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ShadowFlow API
-  version: 0.6.0
+  version: 0.7.0
   description: 行业、概念分钟榜单、盘后研究归档、个股行业/概念归属，以及独立的涨停事件共现和股性研究接口。
 servers:
   - url: http://127.0.0.1:8080
@@ -64,7 +64,7 @@ paths:
         - $ref: "#/components/parameters/TradeDate"
         - name: revision_id
           in: query
-          description: 不填时读取该交易日归档；revision_id 仅为兼容标识。
+          description: 不填时读取该交易日当前数据。指定时只接受仍与当前主数据一致的封存版本；已被替代或封存后发生变动的版本返回 revision_not_materialized。
           schema: { type: string }
         - name: q
           in: query
@@ -83,6 +83,8 @@ paths:
           schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
       responses:
         "200": { $ref: "#/components/responses/RankList" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
   /api/v1/boards/{type}/{code}/intraday:
     get:
       summary: 板块当日分钟序列，盘后回退到含 15:00 的 48 个五分钟资金点
@@ -103,13 +105,15 @@ paths:
         - $ref: "#/components/parameters/To"
         - name: revision_id
           in: query
-          description: 指定后按该归档标识对应的交易日返回完整 48 点。
+          description: 指定后只读取仍与当前主数据一致的封存版本；已被替代或发生变动的版本不借用当前行冒充旧数据。
           schema: { type: string }
         - name: interval
           in: query
           schema: { type: string, const: 5m, default: 5m }
       responses:
         "200": { $ref: "#/components/responses/RankList" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
   /api/v1/boards/{type}/{code}/stocks:
     get:
       summary: 按截面日查询板块成分股
@@ -154,7 +158,7 @@ paths:
         - $ref: "#/components/parameters/TradeDate"
         - name: revision_id
           in: query
-          description: 不填时读取当前个股五分钟联合数据。
+          description: 不填时读取当前个股五分钟联合数据。指定后要求封存版本仍与主数据一致；旧版本的原始行没有物化副本时拒绝读取。
           schema: { type: string }
       responses:
         "200":
@@ -167,7 +171,27 @@ paths:
                   data:
                     type: array
                     items: { $ref: "#/components/schemas/StockResearchPoint" }
-                  meta: { type: object }
+                  meta: { $ref: "#/components/schemas/StockResearchMeta" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/relations/status:
+    get:
+      summary: 查询板块成分同步结果与最后成功截面
+      description: 只读本地运行记录；查询截至 as_of 的成功和失败记录，不触发上游请求。无成功、旧截面和当前截面分别标记；日历覆盖不足时滞后交易日数为 null。
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: 最近成功、最近尝试与新鲜度
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: { $ref: "#/components/schemas/RelationSyncStatus" }
+                  meta: { $ref: "#/components/schemas/RelationFreshnessMeta" }
         "400": { $ref: "#/components/responses/Error" }
   /api/v1/relations/changes:
     get:
@@ -180,7 +204,7 @@ paths:
           schema: { type: string, enum: [industry, concept] }
       responses:
         "200":
-          description: 当日关系变化；首次全量基线不重复展开为 added 事件
+          description: 当日关系变化及扫描结果；首次全量基线不展开为 added。仅成功扫描后的空列表表示无变更，失败或未执行时为 unknown。
           content:
             application/json:
               schema:
@@ -189,7 +213,7 @@ paths:
                   data:
                     type: array
                     items: { $ref: "#/components/schemas/StockBoardRelationChange" }
-                  meta: { type: object }
+                  meta: { $ref: "#/components/schemas/RelationChangesMeta" }
         "400": { $ref: "#/components/responses/Error" }
   /api/v1/research/export:
     get:
@@ -227,6 +251,8 @@ paths:
             text/csv:
               schema: { type: string }
         "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
   /api/v1/research/quality:
     get:
       summary: 每日数据质量摘要
@@ -246,7 +272,7 @@ paths:
         - $ref: "#/components/parameters/TradeDate"
       responses:
         "200":
-          description: 归档标识、内容摘要和当前指针；同一交易日通常只有一条记录
+          description: 归档标识、不可变内容摘要和当前指针；重新封存不同内容时追加版本，不覆盖旧摘要。旧版本保留元数据，原始行只有当前主数据一份。
           content:
             application/json:
               schema:
@@ -275,11 +301,12 @@ paths:
                 type: object
                 properties:
                   data: { type: array, items: { $ref: "#/components/schemas/DailyFeature" } }
-                  meta: { type: object }
+                  meta: { $ref: "#/components/schemas/DailyFeatureMeta" }
         "400": { $ref: "#/components/responses/Error" }
   /api/v1/research/labels:
     get:
-      summary: 查询指定交易日可用的未来收益标签
+      summary: 查询指定交易日的标签资格与诊断价格变化
+      description: 默认只返回 qualified 标签。当前未接入公司行动，因此新生成的未复权价格变化不具有训练资格，正常查询返回空列表和明确原因；include_unqualified=true 可读取诊断值。horizon 按已覆盖的交易所日历计数，缺目标日数据时不跳到更晚日期。
       parameters:
         - $ref: "#/components/parameters/TradeDate"
         - name: revision_id
@@ -287,7 +314,7 @@ paths:
           schema: { type: string }
         - name: target_revision_id
           in: query
-          description: 兼容旧调用；目标数据按交易日主归档读取。
+          description: 限定已绑定的目标封存版本。没有封存目标版本的诊断行其 target_revision_id 为空。
           schema: { type: string }
         - name: type
           in: query
@@ -295,16 +322,20 @@ paths:
         - name: horizon
           in: query
           schema: { type: integer, enum: [1, 3, 5, 10, 20] }
+        - name: include_unqualified
+          in: query
+          description: 显式读取未通过公司行动校验或旧版标签，仅供诊断，不代表可用于训练。
+          schema: { type: boolean, default: false }
       responses:
         "200":
-          description: 未来收益、相对行业收益、最大有利/不利波动标签
+          description: 标签数据及资格状态。诊断极值只采样未来每日收盘，不表示盘中最大有利或不利收益。
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data: { type: array, items: { $ref: "#/components/schemas/FutureReturnLabel" } }
-                  meta: { type: object }
+                  meta: { $ref: "#/components/schemas/FutureLabelMeta" }
         "400": { $ref: "#/components/responses/Error" }
   /api/v1/trading-days:
     get:
@@ -483,10 +514,42 @@ paths:
         "404": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/limit-up/stocks/{code}/dark-money:
+    get:
+      summary: 用户点选后查询单股五分钟累计暗盘
+      description: 仅查询一只股票，不参与今日核心评分。未提供 at 时取今天最近已完成的五分钟桶，盘前无桶则直接返回 unavailable；历史日期须明确 at，未来日期或不合法时点在出站前拒绝。返回 reader 的真实数据时点，未用日终成交额计算盘中占比。读取失败不影响已有排名。
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+        - name: trade_date
+          in: query
+          description: 省略时为上海当天。
+          schema: { type: string, format: date }
+        - name: at
+          in: query
+          description: 上海交易时段09:35至11:30或13:05至15:00的五分钟桶终点；历史日期必填。
+          schema: { type: string, pattern: '^[0-2][0-9]:[0-5][0-9]$' }
+      responses:
+        "200":
+          description: 原始累计暗盘金额或明确的不可用状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: { $ref: "#/components/schemas/LimitUpTodayDarkMoney" }
+                  meta: { $ref: "#/components/schemas/LimitUpTodayDarkMoneyMeta" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /api/v1/limit-up/today-network:
     get:
       summary: 今日封板股票的联动核心
-      description: 实时读取当前仍封住涨停的股票，在这些成员之间建立历史收盘封板共现子图，先把与今日成员历史高频共现、或命中今日涨停简图历史分类主线的未封板股票列为候选；再按“盘中确认满分且无风险折价”的理论上界分批读取盘中行情和自身历史，只有当前第 N 名不含暗盘的真实分严格高于所有未取数候选的上界加暗盘最大增量才停止，同分继续读取。粗筛结束后只对仍可能进入前 N 的少量候选请求一次暗盘资金；暗盘超时或部分失败时降级并标记状态，不阻塞整批；行情或自身历史不完整时明确失败。历史严格截止到今日之前最近一个完整归档日，今日快照与候选行情不写入历史，也不参与历史分母。结果依赖点击时的盘中快照，开板会使成员变化；共现为描述统计，不代表因果、带动或未来收益。
+      description: 读取当前涨停、炸板、跌停三池，以当日事件和本地历史确定排名。题材强度采用固定区间；同一封板成员跨标签只贡献一份最强证据，历史增强要求双方在历史同日、同题材封板。历史事件截止今日之前，累计标签读取全部已存历史并报告覆盖范围。仅对最终 Top N 候选批量补普通行情，失败保留排名并标记 quote_status；刷新排名不请求暗盘、不读候选同分钟分位。三池按日期和 scope 缓存30秒并合并并发读取。结果是规则描述统计，未经收益回测，不表示因果或未来收益。
       parameters:
         - $ref: "#/components/parameters/LimitUpDays"
         - $ref: "#/components/parameters/LimitUpScope"
@@ -512,24 +575,7 @@ paths:
                 required: [data]
                 properties:
                   data: { $ref: "#/components/schemas/LimitUpTodayNetwork" }
-                  meta:
-                    type: object
-                    required: [snapshot_only, history_excludes_today, snapshot_fetched_at, live_candidates, live_quote_status, live_dark_money_status, candidate_history_days, candidate_static_count, candidate_quote_read_count, candidate_coarse_batches, candidate_analyze_calls, dark_money_pool_count, dark_money_requested_count, dark_money_available_count]
-                    properties:
-                      snapshot_only: { type: boolean, const: true }
-                      history_excludes_today: { type: boolean, const: true }
-                      snapshot_fetched_at: { type: string, format: date-time }
-                      live_candidates: { type: boolean, description: 是否已把盘中行情应用到候选列表。 }
-                      live_quote_status: { type: string, enum: [disabled, empty, unavailable, partial, ready], description: 候选行情读取状态。 }
-                      live_dark_money_status: { type: string, enum: [disabled, empty, unavailable, partial, ready], description: 候选暗盘资金读取状态。 }
-                      candidate_history_days: { type: integer, description: 候选自身历史分位固定使用的交易日窗口。 }
-                      candidate_static_count: { type: integer, description: 进入理论排序的静态候选数。 }
-                      candidate_quote_read_count: { type: integer, description: 粗筛实际读取盘中行情的候选数。 }
-                      candidate_coarse_batches: { type: integer, description: 粗筛读取行情和自身历史的批次数。 }
-                      candidate_analyze_calls: { type: integer, description: 候选重新打分次数，含粗筛窗口和最终暗盘重算；历史关系图只构建一次。 }
-                      dark_money_pool_count: { type: integer, description: 粗筛后仍可能进入前 N、需要保留在最终池中的候选数。 }
-                      dark_money_requested_count: { type: integer, description: 最终实际请求暗盘资金的候选数。 }
-                      dark_money_available_count: { type: integer, description: 暗盘资金实际返回可用的候选数。 }
+                  meta: { $ref: "#/components/schemas/LimitUpTodayMeta" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
@@ -643,7 +689,7 @@ components:
               data:
                 type: array
                 items: { $ref: "#/components/schemas/StockBoardRelation" }
-              meta: { type: object }
+              meta: { $ref: "#/components/schemas/RelationFreshnessMeta" }
     BoardQuoteList:
       description: 成分关系与最新行情快照；行情不可用时仍返回成分关系
       content:
@@ -657,6 +703,170 @@ components:
               meta:
                 $ref: "#/components/schemas/BoardQuoteMeta"
   schemas:
+    RelationSyncRun:
+      type: object
+      required: [run_id, trade_date, status, board_count, relation_count, added_count, removed_count, baseline_built, started_at, duration_ms, error_code, error_message]
+      properties:
+        run_id: { type: string }
+        trade_date: { type: string, format: date }
+        status: { type: string, enum: [running, success, partial, failed, skipped] }
+        board_count: { type: integer }
+        relation_count: { type: integer }
+        added_count: { type: integer }
+        removed_count: { type: integer }
+        baseline_built: { type: boolean }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        duration_ms: { type: integer, format: int64 }
+        error_code: { type: string }
+        error_message: { type: string }
+    RelationFailure:
+      type: object
+      required: [trade_date, error_code, error_message]
+      properties:
+        trade_date: { type: string, format: date }
+        error_code: { type: string }
+        error_message: { type: string }
+        finished_at: { type: [string, "null"], format: date-time }
+    RelationAttempt:
+      allOf:
+        - $ref: "#/components/schemas/RelationFailure"
+        - type: object
+          required: [status]
+          properties:
+            status: { type: string, enum: [running, success, partial, failed, skipped] }
+    RelationSyncStatus:
+      type: object
+      required: [recent_runs]
+      properties:
+        last_success:
+          oneOf:
+            - $ref: "#/components/schemas/RelationSyncRun"
+            - type: "null"
+        last_run:
+          oneOf:
+            - $ref: "#/components/schemas/RelationSyncRun"
+            - type: "null"
+        recent_runs:
+          type: array
+          items: { $ref: "#/components/schemas/RelationSyncRun" }
+        checkpoint:
+          oneOf:
+            - $ref: "#/components/schemas/RelationCheckpoint"
+            - type: "null"
+    RelationCheckpoint:
+      type: object
+      description: 当天尚未发布的完整板块进度；不同板块可能在当天不同时间观察，不是同一时点的快照。
+      required: [trade_date, catalog_sha256, total_boards, completed_boards, relation_count, updated_at]
+      properties:
+        trade_date: { type: string, format: date }
+        catalog_sha256: { type: string }
+        total_boards: { type: integer }
+        completed_boards: { type: integer }
+        relation_count: { type: integer }
+        first_observed_at: { type: [string, "null"], format: date-time }
+        last_observed_at: { type: [string, "null"], format: date-time }
+        updated_at: { type: string, format: date-time }
+    RelationFreshnessMeta:
+      type: object
+      required: [as_of, freshness, stale_trading_days, stale_trading_days_available]
+      properties:
+        as_of: { type: string, format: date }
+        freshness: { type: string, enum: [no_data, current, stale], description: 截至 as_of 从未成功、同日成功、或仅有更早成功截面。 }
+        last_success_trade_date: { type: string, format: date }
+        last_success_finished_at: { type: [string, "null"], format: date-time }
+        stale_trading_days: { type: [integer, "null"], description: 最后成功日至 as_of 的交易日数；日历未覆盖时为 null。 }
+        stale_trading_days_available: { type: boolean }
+        last_run_trade_date: { type: string, format: date }
+        last_run_status: { type: string, enum: [running, success, partial, failed, skipped] }
+        last_failure:
+          oneOf:
+            - $ref: "#/components/schemas/RelationFailure"
+            - type: "null"
+    RelationChangesMeta:
+      allOf:
+        - $ref: "#/components/schemas/RelationFreshnessMeta"
+        - type: object
+          required: [trade_date, sync_status, data_status, has_successful_scan]
+          properties:
+            trade_date: { type: string, format: date }
+            board_type: { type: string, enum: [industry, concept, ""] }
+            sync_status: { type: string, enum: [success, running, failed, no_run] }
+            data_status: { type: string, enum: [changes, no_changes, unknown] }
+            has_successful_scan: { type: boolean, description: 当日已有成功扫描时，后续失败不撤销已经确认的变更。 }
+            last_attempt:
+              oneOf:
+                - $ref: "#/components/schemas/RelationAttempt"
+                - type: "null"
+    FutureLabelMeta:
+      type: object
+      required: [count, trade_date, horizon, include_unqualified, unqualified_count, corporate_actions_available, return_basis, extrema_basis, training_ready, status]
+      properties:
+        count: { type: integer }
+        trade_date: { type: string, format: date }
+        rank_type: { type: string, enum: [industry, concept, stock, ""] }
+        horizon: { type: integer, enum: [0, 1, 3, 5, 10, 20] }
+        target_revision_id: { type: string }
+        include_unqualified: { type: boolean }
+        unqualified_count: { type: integer, description: 当前查询命中的未通过资格校验行数，可能被默认过滤。 }
+        corporate_actions_available: { type: boolean, const: false }
+        return_basis: { type: string, const: unadjusted_close_price_change }
+        extrema_basis: { type: string, const: daily_closes_only }
+        training_ready: { type: boolean, const: false }
+        status: { type: string, const: corporate_actions_missing }
+    KlineValues:
+      type: object
+      required: [open_price, high_price, low_price, close_price, volume, turnover]
+      properties:
+        open_price: { type: number }
+        high_price: { type: number }
+        low_price: { type: number }
+        close_price: { type: number }
+        volume: { type: integer, format: int64, description: 手，100股为1手。 }
+        turnover: { type: integer, format: int64, description: 元。 }
+    KlineCorrection:
+      type: object
+      required: [snapshot_at, reason, evidence, original, corrected]
+      properties:
+        snapshot_at: { type: string, format: date-time }
+        reason: { type: string }
+        evidence: { type: string }
+        original: { $ref: "#/components/schemas/KlineValues" }
+        corrected: { $ref: "#/components/schemas/KlineValues" }
+    StockKlineQuality:
+      type: object
+      required: [trade_date, market, code, source, parser_version, validation_status, volume_unit, volume_basis, corrections, observed_at]
+      properties:
+        trade_date: { type: string, format: date }
+        market: { type: integer, format: int64 }
+        code: { type: string }
+        source: { type: string }
+        parser_version: { type: string }
+        validation_status: { type: string, enum: [daily_ohlc_verified, daily_ohlc_corrected, daily_ohlc_unchecked, legacy_unverified] }
+        volume_unit: { type: string, const: lot_100_shares }
+        volume_basis: { type: string, enum: [supplier_reported, rounded_cumulative_minute_shares] }
+        source_volume_shares:
+          type: array
+          description: 同花顺各五分钟桶的原始股数，按48个桶顺序保留；无原始证据的桶为 null。
+          items: { type: [integer, "null"], format: int64 }
+        corrections:
+          type: array
+          items: { $ref: "#/components/schemas/KlineCorrection" }
+        observed_at: { type: string, format: date-time }
+    StockResearchMeta:
+      type: object
+      required: [trade_date, stock_code, interval, money_points, kline_points, revision_id, kline_quality, volume_unit]
+      properties:
+        trade_date: { type: string, format: date }
+        stock_code: { type: string }
+        interval: { type: string, const: 5m }
+        money_points: { type: integer }
+        kline_points: { type: integer }
+        revision_id: { type: string }
+        volume_unit: { type: string, const: lot_100_shares }
+        kline_quality:
+          type: array
+          items: { $ref: "#/components/schemas/StockKlineQuality" }
     ThsFocusArchive:
       type: object
       required: [trade_date, scope, status, snapshot]
@@ -945,7 +1155,7 @@ components:
         strongest_overlap_days: { type: integer }
         theme_tags:
           type: array
-          description: 该股在回看窗口内积累的同花顺涨停简图分类标签，最多返回前 8 个；不是完整行业/概念成份。
+          description: 该股截至历史截止日的全部已存累计分类，展示最多8个；表示曾有涨停归因，不是当前有效行业/概念成分全集。
           items: { $ref: "#/components/schemas/LimitUpThemeTag" }
         theme_neighbor_count: { type: integer, description: 与今日其他封板成员共享至少一个有效同花顺题材标签的成员数。 }
         theme_strength: { type: number, description: 与今日其他封板成员共享题材的 IDF 加权强度和；独立于同日收盘封板共现。 }
@@ -959,7 +1169,7 @@ components:
           items: { $ref: "#/components/schemas/LimitUpLink" }
     LimitUpTodayNetwork:
       type: object
-      required: [trade_date, snapshot_at, trade_status, trade_status_name, sealed_count, broken_count, down_count, history_as_of, lookback_days, scope, min_overlap, coverage, history_available, members, cores, candidates, candidate_limit, mainline_themes, theme_mainline, mainline_candidates, mainline_intersections, live_candidate, live_unavailable]
+      required: [trade_date, snapshot_at, trade_status, trade_status_name, sealed_count, broken_count, down_count, history_as_of, lookback_days, scope, min_overlap, coverage, history_available, members, cores, candidates, candidate_limit, score_version, rank_basis, quote_status, dark_money_requested_count, common_limit_up_days, mainline_themes, theme_mainline, mainline_candidates, mainline_intersections, live_candidate, live_unavailable]
       properties:
         trade_date: { type: string, format: date }
         snapshot_at: { type: string, format: date-time, description: 实时封板快照的读取时刻；盘中成员和计数可能随后变化。 }
@@ -987,13 +1197,24 @@ components:
           description: 与今日封板成员历史共现或共享有效题材主线、但今日未封板的待选股，按综合分降序。
           items: { $ref: "#/components/schemas/LimitUpTodayCandidate" }
         candidate_limit: { type: integer, description: 统一候选结果集和每条实时主线内部保留的候选数量上限。 }
+        score_version: { type: string, const: today-core-v2 }
+        rank_basis: { type: string, const: live_events_local_history }
+        quote_status: { type: string, enum: [empty, disabled, ready, partial, failed] }
+        quote_fetched_at: { type: [string, "null"], format: date-time }
+        quote_provider: { type: string, description: 行情适配器未提供来源时省略，不从调用顺序推断供应商。 }
+        dark_money_requested_count: { type: integer, const: 0, description: 排名请求不读取暗盘；用户单股查询为独立请求。 }
+        common_limit_up_days: { type: integer, description: 历史事件窗口的完整采集日数。 }
+        theme_coverage:
+          oneOf:
+            - $ref: "#/components/schemas/LimitUpThemeCoverage"
+            - type: "null"
         mainline_themes:
           type: array
           description: 兼容字段，当前为空；今日主线改用 theme_mainline。
           items: { $ref: "#/components/schemas/LimitUpMainlineTheme" }
         theme_mainline:
           type: array
-          description: 由当前封板成员的历史题材标签实时聚类出的多条题材主线；至少 2 只成员共享同一标签。个股优先使用同花顺涨停简图历史累计分类标签；没有有效历史标签时，使用本地东财概念/行业关系兜底，并按名称映射到可识别的同花顺题材。按成员核心度、标签 IDF、时效和封板质量加权，不使用历史标签近期度。不解析今日实时 reason，未分类/其他/无明确原因的分类不参与。
+          description: 至少两只当前封板成员共享的有效历史题材。优先使用同花顺累计分类，缺标签时用本地东财成分兜底；按固定区间的封板数量、集中度、封板质量和时效计分。所有方向参与评分，展示截断不改变分数；历史标签频次不加分。
           items: { $ref: "#/components/schemas/LimitUpThemeCluster" }
         mainline_candidates:
           type: array
@@ -1003,15 +1224,80 @@ components:
           type: array
           description: 两条实时主线共享的当前封板成员；只描述交叉，不合并主线。
           items: { $ref: "#/components/schemas/LimitUpTodayMainlineIntersection" }
-        live_candidate: { type: boolean, description: 本次候选列表是否取得并应用了盘中行情。false时列表仅为历史观察。 }
+        live_candidate: { type: boolean, description: 是否取得候选展示行情；行情始终不影响分数与排序。 }
         live_unavailable: { type: boolean, description: 已尝试读取候选行情，但至少一只候选或整批行情不可用。 }
+    LimitUpThemeCoverage:
+      type: object
+      required: [first_date, as_of, stock_count]
+      properties:
+        first_date: { type: string, description: 已存累计分类的最早日期，无数据时为空。 }
+        as_of: { type: string, format: date }
+        stock_count: { type: integer, description: 截至 as_of 至少有一个有效分类的股票数，不是全市场板块成员全集。 }
+    LimitUpTodayDarkMoney:
+      type: object
+      required: [code, available]
+      properties:
+        code: { type: string }
+        available: { type: boolean }
+        dark_money: { type: number, description: 原始累计净额，元；不可用时省略，真实零和负值保留。 }
+        snapshot_at: { type: string, format: date-time, description: 实际资金记录时点，可早于请求桶终点。 }
+        fetched_at: { type: string, format: date-time }
+    LimitUpTodayDarkMoneyMeta:
+      type: object
+      required: [stock_code, trade_date, at, status, logical_reads, logical_quote_work, physical_http_attempts, physical_http_attempts_known]
+      properties:
+        stock_code: { type: string }
+        trade_date: { type: string, format: date }
+        at: { type: [string, "null"], format: date-time }
+        status: { type: string, enum: [ready, unavailable, failed] }
+        reason: { type: string }
+        logical_reads: { type: integer, enum: [0, 1], description: 本次交给暗盘读取器的单股任务数；缓存命中也可能为1，不表示实际HTTP数。 }
+        logical_quote_work: { type: integer, const: 0 }
+        physical_http_attempts: { type: "null" }
+        physical_http_attempts_known: { type: boolean, const: false }
+        error: { type: string }
+    LimitUpTodayMeta:
+      type: object
+      required: [snapshot_only, history_excludes_today, snapshot_fetched_at, live_candidates, live_quote_status, live_dark_money_status, score_version, rank_basis, quote_status, common_limit_up_days, candidate_quote_read_count, dark_money_requested_count]
+      properties:
+        snapshot_only: { type: boolean, const: true }
+        history_excludes_today: { type: boolean, const: true }
+        snapshot_fetched_at: { type: string, format: date-time }
+        live_candidates: { type: boolean }
+        live_quote_status: { type: string, enum: [empty, disabled, ready, partial, failed] }
+        live_dark_money_status: { type: string, const: disabled }
+        score_version: { type: string, const: today-core-v2 }
+        rank_basis: { type: string, const: live_events_local_history }
+        quote_status: { type: string, enum: [empty, disabled, ready, partial, failed] }
+        quote_fetched_at: { type: [string, "null"], format: date-time }
+        quote_provider: { type: string, description: 无来源证据时为空或省略。 }
+        theme_as_of: { type: string, description: 本地历史标签截止日期，无历史时为空。 }
+        theme_coverage:
+          oneOf:
+            - $ref: "#/components/schemas/LimitUpThemeCoverage"
+            - type: "null"
+        common_limit_up_days: { type: integer }
+        candidate_quote_read_count: { type: integer, description: 交给行情读取器的股票代码数，上限为最终候选数；不表示实际HTTP请求次数。 }
+        dark_money_requested_count: { type: integer, const: 0 }
+    LimitUpTodayThemeEvidence:
+      type: object
+      required: [code, name, strength, expected_available, common_days, qualified_edges, contribution]
+      properties:
+        code: { type: string }
+        name: { type: string }
+        strength: { type: number, description: 固定区间主线强度 M。 }
+        expected_seal_count: { type: number }
+        expected_available: { type: boolean }
+        common_days: { type: integer, description: 合格的同题材共封边所覆盖的历史日期并集大小。 }
+        qualified_edges: { type: integer, description: 满足最少共同次数且不低于两次的历史关系数。 }
+        contribution: { type: number, description: 单方向 E=M×(0.60+0.40H)，H=K/(K+5)。 }
     LimitUpThemeTag:
       type: object
       required: [code, name, occurrences, recent_occurrences, first_date, last_date]
       properties:
         code: { type: string }
         name: { type: string }
-        occurrences: { type: integer, description: 窗口内该股进入该题材的天数；东财兜底标签固定为 1。 }
+        occurrences: { type: integer, description: 当前读取范围内该股进入该题材的天数；今日核心使用全部已存累计历史，股票研究使用所选窗口。东财兜底标签固定为1；次数不用于今日候选加分。 }
         recent_occurrences: { type: integer, description: 最近60个自然日内该股进入该题材的天数。 }
         first_date: { type: string, format: date }
         last_date: { type: string, format: date }
@@ -1032,12 +1318,15 @@ components:
           items: { $ref: "#/components/schemas/LimitUpThemeTag" }
     LimitUpThemeCluster:
       type: object
-      required: [code, name, member_count, weight, sources, freshness, seal_quality, last_seal_at, broken_count, down_count, member_codes]
+      required: [code, name, member_count, weight, sources, freshness, seal_quality, concentration_available, last_seal_at, broken_count, down_count, member_codes]
       properties:
         code: { type: string }
         name: { type: string }
         member_count: { type: integer, description: 共享该题材的今日封板成员数。 }
-        weight: { type: number, description: 按核心度、标签 IDF、时效和封板质量衰减后的归一化主线权重；不使用历史标签近期度。 }
+        weight: { type: number, description: 固定区间强度 M=n/(n+3)×集中度×封板质量×时效；不除以当前最大值，保留弱题材、时效衰减和炸板扣减。集中度缺证据时须结合 concentration_available 解读。 }
+        expected_seal_count: { type: number, description: 同一可识别股票范围下的自然期望封板数 S×m/U；缺覆盖时省略。 }
+        concentration: { type: number, description: max(0,(n-e)/(n+e))；缺覆盖时省略。 }
+        concentration_available: { type: boolean }
         sources:
           type: array
           description: 该主线成员标签的来源集合。
@@ -1129,28 +1418,32 @@ components:
         core_name: { type: string }
         overlap_days: { type: integer }
         heat_adjusted_overlap: { type: number }
-        phi: { type: number, description: φ 相关系数，已扣除候选股与该成员各自的封板频率；0 表示无关联，越高表示越专门跟随该核心。 }
+        phi: { type: number, description: 二元事件 φ 描述统计，仅作共现诊断；0表示在当前样本中没有线性关联，不证明独立或因果。 }
         last_shared_date: { type: string, format: date }
     LimitUpTodayCandidate:
       type: object
-      required: [code, name, market_type, score, mainline_score, mainline_fit, mainline_rank, mainline_codes, cross_mainline_count, live_score, history_score, risk_score, risk_penalty, strength, coverage, effective_links, seal_days, touch_days, last_seal_date, last_shared_date, strongest_core_code, strongest_core_name, strongest_overlap_days, strongest_heat, strongest_phi, theme_score, themes, theme_tags, top_links, live_available, limit_ratio, touched_limit, risk_flags, turnover_history_days, main_flow_history_days, dark_money_history_days]
+      required: [code, name, market_type, score, mainline_score, mainline_fit, mainline_rank, mainline_codes, cross_mainline_count, theme_evidence, broken_discount, live_score, history_score, risk_score, risk_penalty, strength, coverage, effective_links, seal_days, touch_days, last_seal_date, last_shared_date, strongest_core_code, strongest_core_name, strongest_overlap_days, strongest_heat, strongest_phi, theme_score, themes, theme_tags, top_links, live_available, limit_ratio, touched_limit, risk_flags, turnover_history_days, main_flow_history_days, dark_money_history_days]
       properties:
         code: { type: string }
         name: { type: string }
         market_type: { type: string }
-        score: { type: number, description: 0到100的候选分。主线组内使用该组的 mainline_fit；全局候选使用跨主线共振 mainline_score。有实时行情时=100×(30%盘中承接+40%主线项+20%历史特异性+10%关联覆盖)，再乘最多15%的风险折价；无实时行情时实时项退出，其余三项重新归一化。 }
-        mainline_score: { type: number, description: 0到1的多主线共振分，公式为 1 - ∏(1 - 单主线贴合)。同时命中多条主线时按独立证据叠加，收益递减，不再使用最强80%+次强20%。 }
-        mainline_fit: { type: number, description: 0到1的单主线贴合分：主线权重 × (o+r)/(o+r+2)，其中o为历史出现次数、r为近60日出现次数。主线组内候选按该值计算。 }
+        score: { type: number, description: 0到100的规则分。每条方向 E=M×(0.60+0.40H)，将 E 分摊到其封板成员 q=1-(1-E)^(1/n)；同一成员跨标签只保留最大 q，再按100×(1-∏(1-q))合成。炸板候选乘0.8。分数不使用候选实时行情、暗盘或自身涨停次数。 }
+        mainline_score: { type: number, description: 兼容展示字段，候选命中的最大单方向 E；最终总分按成员去重组合。 }
+        mainline_fit: { type: number, description: 最大单方向 E；主线组内为该方向的 E，不按标签出现频次加分。 }
         mainline_rank: { type: integer, description: 该候选在当前主线组内的排名；全局候选为0。 }
         mainline_codes:
           type: array
           description: 该候选命中的全部实时主线代码，按贴合度降序。
           items: { type: string }
         cross_mainline_count: { type: integer, description: 命中的实时主线数量；大于1表示该候选跨主线。 }
-        live_score: { type: number, description: 0到1的盘中承接确认分：启动承接30%+剩余空间20%+换手自身历史分位15%+量比10%+主力资金自身历史分位10%+暗盘资金自身历史分位15%；换手、主力和暗盘资金按该股最近20个交易日、同一5分钟时点的自身历史计算，量比直接使用东财自身基准值，样本不足的项退出并按可用项重新归一化；已触板但当前未封扣20%。暗盘只对粗筛后的少量候选请求，不参与每批粗筛。不奖励接近涨停，触板不是加分项。行情不可用时为0。 }
-        history_score: { type: number, description: 0到1的历史特异性分，来自按候选与今日核心φ相关系数、共现置信度和核心度加权的强度，并在本批候选中归一化；仅题材候选为0。 }
-        risk_score: { type: number, description: 0到1的执行风险安全度，1表示未命中风险规则；最终只作为最多15%的折价，不直接作为正分。 }
-        risk_penalty: { type: number, description: 0到100的风险扣分，等于(1-risk_score)×100；0表示未命中风险规则，越高越需要人工复核。 }
+        theme_evidence:
+          type: array
+          items: { $ref: "#/components/schemas/LimitUpTodayThemeEvidence" }
+        broken_discount: { type: number, minimum: 0, maximum: 1, description: 当前在炸板池的候选折价20%，其他候选为0。 }
+        live_score: { type: number, const: 0, description: 兼容字段；实时行情已经退出评分。 }
+        history_score: { type: number, description: 最大单方向 H=K/(K+5)，K是满足历史同日、同题材封板的合格边日期并集大小。 }
+        risk_score: { type: number, description: 展示用风险指标，不改变最终排名。 }
+        risk_penalty: { type: number, description: 展示用风险指标，不作为候选总分扣分；实际炸板折价见 broken_discount。 }
         strength: { type: number, description: 主线关联度：与最强 3 个今日成员的核心度加权 φ 均值，并按共现次数收缩稀疏样本；已扣除候选股自身封板频率。 }
         coverage: { type: number, description: 关联到的今日封板成员数除以今日封板总数。 }
         effective_links: { type: integer }
@@ -1175,30 +1468,32 @@ components:
         top_links:
           type: array
           items: { $ref: "#/components/schemas/LimitUpCandidateLink" }
-        live_available: { type: boolean, description: 是否取得该候选的盘中行情。false时不能把历史分当作盘中确认。 }
+        live_available: { type: boolean, description: 是否取得该候选的展示行情；无行情仍保留基于事件和本地证据的排名。 }
         change_percent: { type: [number, "null"], description: 盘中涨跌幅，单位为百分点，7.5代表7.5%。 }
         turnover_rate: { type: [number, "null"], description: 盘中换手率，单位为百分点，3.2代表3.2%。 }
         volume_ratio: { type: [number, "null"], description: 盘中量比；上游未返回时省略。 }
         main_net_inflow: { type: [number, "null"], description: 主力净流入金额，单位元；负值表示净流出。 }
         main_net_inflow_pct: { type: [number, "null"], description: 主力净占比，单位为百分点，-7.15代表-7.15%。 }
-        dark_money: { type: [number, "null"], description: 盘中暗盘资金累计净额，单位元；负值表示净流出。 }
-        dark_money_pct: { type: [number, "null"], description: 暗盘资金净额占当日成交额的比例，单位为百分点。 }
-        turnover_percentile: { type: [number, "null"], description: 该股当前换手率相对自身最近20个交易日同一5分钟时点历史的百分位，0到100；样本少于5日时不计算。 }
-        main_flow_percentile: { type: [number, "null"], description: 该股当前主力净占比相对自身最近20个交易日同一5分钟时点历史的百分位，0到100；样本少于5日时不计算。 }
-        dark_money_percentile: { type: [number, "null"], description: 该股当前暗盘资金占成交额比例相对自身最近20个交易日同一5分钟时点历史的百分位，0到100；样本少于5日时不计算。 }
-        turnover_history_days: { type: integer, description: 本次参与换手自身历史分位的样本交易日数。 }
-        main_flow_history_days: { type: integer, description: 本次参与资金自身历史分位的样本交易日数。 }
-        dark_money_history_days: { type: integer, description: 本次参与暗盘资金自身历史分位的样本交易日数。 }
+        dark_money: { type: [number, "null"], description: 兼容字段；刷新排名不读取暗盘，单股按需资金由独立接口返回。 }
+        dark_money_pct: { type: [number, "null"], description: 兼容字段，当前排名请求不计算。 }
+        turnover_percentile: { type: [number, "null"], description: 兼容字段，同分钟分位已退出今日核心请求。 }
+        main_flow_percentile: { type: [number, "null"], description: 兼容字段，同分钟分位已退出今日核心请求。 }
+        dark_money_percentile: { type: [number, "null"], description: 兼容字段，同分钟分位已退出今日核心请求。 }
+        turnover_history_days: { type: integer, const: 0 }
+        main_flow_history_days: { type: integer, const: 0 }
+        dark_money_history_days: { type: integer, const: 0 }
         turnover_amount: { type: [number, "null"], description: 盘中成交额，单位元；低于2000万会触发低流动性风险提示。 }
         distance_to_limit: { type: [number, "null"], description: 距涨停空间，单位为百分点；创业板/科创板按20%、主板普通与主板ST按10%。 }
         limit_ratio: { type: number, description: 该股票适用的涨停幅度，单位为百分点：主板普通与主板ST 10、创业板/科创板20、北交所30。 }
         touched_limit: { type: boolean, description: 盘中最高价是否触及按前收计算的涨停价。 }
         risk_flags:
           type: array
-          description: 盘中行情缺失、追涨、已触板未封、距涨停空间不足、主力或暗盘资金净流出、资金处于自身历史后10%、换手处于自身历史前10%、量比过热、自身历史样本不足、ST、上市不足60日、低流动性等风险提示；存在提示不代表自动排除。
+          description: 盘中行情缺失、已触板未封、空间、量比、资金、ST、上市日和流动性等展示提示，不参与最终排名，也不代表自动排除。
           items: { type: string }
     BoardQuoteMeta:
       type: object
+      allOf:
+        - $ref: "#/components/schemas/RelationFreshnessMeta"
       properties:
         as_of: { type: string, format: date }
         board_type: { type: string, enum: [industry, concept] }
@@ -1541,8 +1836,33 @@ components:
         max_dark_drawdown: { type: integer, format: int64 }
         intraday_reversal: { type: boolean }
         price_money_divergence: { type: boolean }
+    DailyFeatureSet:
+      type: object
+      required: [revision_id, trade_date, feature_version, source_revisions, calendar_window, generated_at]
+      properties:
+        revision_id: { type: string }
+        trade_date: { type: string }
+        feature_version: { type: string }
+        source_revisions:
+          type: [array, "null"]
+          description: 实际参与特征的连续归档链，遇缺失交易日即停止。
+          items: { $ref: "#/components/schemas/ArchiveRevision" }
+        calendar_window:
+          type: [array, "null"]
+          description: 生成时交易所日历给出的预期窗口，含信号日，倒序最多60个交易日；缺归档日期也保留，用于检测后续补档引起的依赖变化。旧版本为空，需要明确重建。
+          items: { type: string, format: date }
+        generated_at: { type: string, format: date-time }
+    DailyFeatureMeta:
+      type: object
+      required: [count, trade_date, rank_type, feature_set]
+      properties:
+        count: { type: integer }
+        trade_date: { type: string, format: date }
+        rank_type: { type: string, enum: [industry, concept, stock, ""] }
+        feature_set: { $ref: "#/components/schemas/DailyFeatureSet" }
     FutureReturnLabel:
       type: object
+      required: [signal_revision_id, target_revision_id, signal_date, target_date, horizon, rank_type, market, code, return_rate, max_favorable_return, max_adverse_return, label_version, label_status, path_close_days, generated_at]
       properties:
         signal_revision_id: { type: string }
         target_revision_id: { type: string }
@@ -1552,11 +1872,13 @@ components:
         rank_type: { type: string, enum: [industry, concept, stock] }
         market: { type: integer, format: int64 }
         code: { type: string }
-        return_rate: { type: number }
-        relative_industry_return: { type: number, nullable: true }
-        max_favorable_return: { type: number }
-        max_adverse_return: { type: number }
+        return_rate: { type: number, description: 未通过资格校验时仅表示目标未复权收盘/信号未复权收盘-1，包含除权断点，不能当作持有收益。 }
+        relative_industry_return: { type: [number, "null"], description: 与行业价格变化之差，同样受 label_status 限定。 }
+        max_favorable_return: { type: number, description: 未来已存在日收盘相对信号收盘的最大价格变化，仅采样收盘且受 label_status 限定。 }
+        max_adverse_return: { type: number, description: 未来已存在日收盘相对信号收盘的最小价格变化；不是使用最高/最低价的盘中极值。 }
         label_version: { type: string }
+        label_status: { type: string, description: qualified 才允许正常返回；legacy_unqualified 表示旧语义保留行，其余状态说明未复权或窗口/目标不完整。 }
+        path_close_days: { type: integer, description: 信号日之后至目标日之间实际可用的日收盘数；小于 horizon 表示路径不完整。 }
         generated_at: { type: string, format: date-time }
     QualityEnvelope:
       type: object

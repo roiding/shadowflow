@@ -30,6 +30,7 @@ func testServer(t *testing.T, staticDir string) (*Server, *sqlite.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	store.WithAnalyticsCalendar(calendar)
 	server, err := New(store, calendar, slog.New(slog.NewTextHandler(os.Stderr, nil)), Options{StaticDir: staticDir})
 	if err != nil {
 		store.Close()
@@ -223,6 +224,11 @@ func TestStockResearchAndQualityAPIsExpose48PlusDailyArchive(t *testing.T) {
 	ctx := context.Background()
 	location := time.FixedZone("Asia/Shanghai", 8*60*60)
 	tradeDate := "2026-08-14"
+	calendar, err := tradingcalendar.NewCalendar(nil, nil, "2027-12-31")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.WithAnalyticsCalendar(calendar)
 	closeAt := time.Date(2026, 8, 14, 15, 0, 0, 0, location)
 	record := graymarket.RankRecord{TradeDate: tradeDate, SnapshotAt: closeAt, RankType: graymarket.RankStock,
 		Rank: 1, Market: 0, Code: "000001", Name: "one", QuoteAvailable: true, OpenPrice: 10, ClosePrice: 11, FetchedAt: closeAt}
@@ -264,6 +270,11 @@ func TestRevisionFeatureAndVersionedExportAPIs(t *testing.T) {
 	ctx := context.Background()
 	location := time.FixedZone("Asia/Shanghai", 8*60*60)
 	tradeDate := "2026-08-14"
+	calendar, err := tradingcalendar.NewCalendar(nil, nil, "2027-12-31")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.WithAnalyticsCalendar(calendar)
 	closeAt := time.Date(2026, 8, 14, 15, 0, 0, 0, location)
 	moneyPoints := func(snapshot graymarket.RankSnapshot) []graymarket.MoneyPoint {
 		result := make([]graymarket.MoneyPoint, 0, len(snapshot.Records)*48)
@@ -318,7 +329,7 @@ func TestRevisionFeatureAndVersionedExportAPIs(t *testing.T) {
 	}
 	for target, expected := range map[string]string{
 		"/api/v1/research/revisions?trade_date=" + tradeDate:                                                       `"revision_id":"api-revision"`,
-		"/api/v1/research/features?trade_date=" + tradeDate + "&type=stock":                                        `"feature_version":"daily-features-v1"`,
+		"/api/v1/research/features?trade_date=" + tradeDate + "&type=stock":                                        `"feature_version":"daily-features-v2"`,
 		"/api/v1/research/labels?trade_date=" + tradeDate + "&horizon=5":                                           `"data":[]`,
 		"/api/v1/ranks/daily-close?type=stock&trade_date=" + tradeDate + "&revision_id=api-revision":               `"revision_id":"api-revision"`,
 		"/api/v1/boards/industry/BK001/trend?from=" + tradeDate + "&to=" + tradeDate + "&revision_id=api-revision": `"revision_id":"api-revision"`,

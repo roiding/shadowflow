@@ -154,6 +154,28 @@ func TestFetchBoardConstituentsStopsAtExactFullPageTotal(t *testing.T) {
 	}
 }
 
+func TestFetchBoardConstituentsRejectsChangedOrUnderreportedTotals(t *testing.T) {
+	for _, scenario := range []string{"changed", "underreported"} {
+		t.Run(scenario, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if scenario == "underreported" {
+					_, _ = w.Write([]byte(`{"rc":0,"data":{"total":1,"diff":[{"f12":"000001","f13":0},{"f12":"000002","f13":0}]}}`))
+				} else if r.URL.Query().Get("pn") == "1" {
+					_, _ = w.Write([]byte(`{"rc":0,"data":{"total":4,"diff":[{"f12":"000001","f13":0},{"f12":"000002","f13":0}]}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"rc":0,"data":{"total":3,"diff":[{"f12":"000003","f13":0}]}}`))
+				}
+			}))
+			defer server.Close()
+			client := NewClient("unused", server.Client(), 2).WithQuoteBaseURLs([]string{server.URL})
+			rows, err := client.FetchBoardConstituents(context.Background(), graymarket.Board{Code: "BK001", Type: graymarket.BoardIndustry})
+			if err == nil || rows != nil {
+				t.Fatalf("invalid full-board response was accepted: %v %v", rows, err)
+			}
+		})
+	}
+}
+
 func TestFetchBoardCatalogRejectsUnderreportedTotal(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("pn") {

@@ -18,6 +18,7 @@ import (
 	"github.com/roiding/shadowflow/internal/datasource/upstream"
 	"github.com/roiding/shadowflow/internal/marketdata"
 	"github.com/roiding/shadowflow/internal/repository/sqlite"
+	"github.com/roiding/shadowflow/internal/tradingcalendar"
 )
 
 // collectStockKlineRange patches every missing 5-minute kline between two
@@ -44,6 +45,11 @@ func collectStockKlineRange(cfg config.Config, from, to string) error {
 		return err
 	}
 	defer store.Close()
+	calendar, err := tradingcalendar.Load(cfg.CalendarPath)
+	if err != nil {
+		return fmt.Errorf("load analytics calendar: %w", err)
+	}
+	store.WithAnalyticsCalendar(calendar)
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	bootstrapCtx, bootstrapCancel := context.WithTimeout(context.Background(), cfg.ProxyPoolRequestTimeout)
 	upstreamResult, err := upstream.NewClient(bootstrapCtx, cfg, logger)

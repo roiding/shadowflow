@@ -20,10 +20,9 @@ test('event archive run rows use the shared Chinese label', () => {
   assert.ok(qualityViewSource.includes('collectionRunLabel(run.snapshot_kind)'))
 })
 
-test('archive manifest reports both Eastmoney and THS five-minute sources', () => {
-  assert.ok(qualityViewSource.includes('sources.stock_kline_5m'))
-  assert.ok(qualityViewSource.includes('sources.stock_trends_1m_241'))
-  assert.ok(qualityViewSource.includes('sources.ths_kline_5m_actual'))
+test('archive manifest validation remains visible', () => {
+  assert.ok(qualityViewSource.includes('manifest?.validation_errors?.length'))
+  assert.ok(qualityViewSource.includes('manifest?.updated_at'))
 })
 
 test('event archive requests and query keys carry the selected scope', () => {

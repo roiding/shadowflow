@@ -218,22 +218,7 @@ export interface DailyFeature {
   price_money_divergence: boolean
 }
 
-export interface FutureReturnLabel {
-  signal_revision_id: string
-  target_revision_id: string
-  signal_date: string
-  target_date: string
-  horizon: number
-  rank_type: RankType
-  market: number
-  code: string
-  return_rate: number
-  relative_industry_return?: number
-  max_favorable_return: number
-  max_adverse_return: number
-  label_version: string
-  generated_at: string
-}
+export type FutureReturnLabel = components['schemas']['FutureReturnLabel']
 
 export interface QualityMeta {
   trade_date: string

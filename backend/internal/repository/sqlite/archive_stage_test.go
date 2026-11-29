@@ -14,6 +14,7 @@ import (
 
 func completeArchiveFixture(t *testing.T, store *Store, date string, stocks int, seal bool) graymarket.RankSnapshot {
 	t.Helper()
+	setTestCalendar(t, store)
 	ctx := context.Background()
 	location := time.FixedZone("Asia/Shanghai", 8*3600)
 	at, err := time.ParseInLocation("2006-01-02 15:04", date+" 15:00", location)
@@ -129,8 +130,8 @@ func TestStockArchiveReplacementPublishesOnlyCompleteStage(t *testing.T) {
 		t.Fatalf("replacement quality is stale: %v %v", quality, err)
 	}
 	manifest, err := store.ArchiveManifest(ctx, snapshot.TradeDate)
-	if err != nil || manifest.Status != archiveManifestPending {
-		t.Fatalf("replacement requires new klines: %v %v", manifest, err)
+	if err != nil || manifest.Status != archiveManifestCompleted {
+		t.Fatalf("replacement funding should be sealed independently from klines: %v %v", manifest, err)
 	}
 	series, err := store.StockResearchSeries(ctx, "000001", snapshot.TradeDate)
 	if err != nil || series[0].DarkMoney != 900 {

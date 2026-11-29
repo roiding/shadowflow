@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +19,9 @@ import (
 )
 
 var errDependencyUnavailable = errors.New("scheduled job dependency is unavailable")
-var errRelationWindowClosed = errors.New("automatic relation synchronization must finish before 09:15 Asia/Shanghai on its trade date")
+var errRelationWindowClosed = errors.New("automatic relation synchronization waits for a closed-market window")
+var errRelationDateClosed = errors.New("relation synchronization cannot run outside its Shanghai observation date")
+var errLegacyRelationJob = errors.New("legacy relation invitation is replaced by the persistent daily job")
 var errPrewarmWindowClosed = errors.New("scheduled proxy prewarm task is outside its valid execution window")
 
 type collectorService interface {
@@ -36,6 +40,18 @@ type collectorService interface {
 type archivePartCollector interface {
 	CollectEndOfDayPart(context.Context, time.Time, graymarket.RankType) error
 	HasEndOfDayPart(context.Context, string, graymarket.RankType) (bool, error)
+}
+
+type endOfDayProgressCollector interface {
+	RecoverEndOfDayProgress(context.Context, time.Time) error
+}
+
+type fundingSealer interface {
+	SealEndOfDayFunding(context.Context, string) error
+}
+
+type weeklyKlineCollector interface {
+	CollectWeeklyStockKlineRange(context.Context, time.Time, time.Time) (int, []string, error)
 }
 
 type limitUpCollector interface {
@@ -66,6 +82,7 @@ type Options struct {
 	ProxyPrewarmEnabled   bool
 	LimitUpArchiveEnabled bool
 	THSAccountDataEnabled bool
+	BarkURL               string
 }
 
 type Scheduler struct {
@@ -81,6 +98,7 @@ type Scheduler struct {
 	lastLeaseSweep time.Time
 	jobsWG         sync.WaitGroup
 	options        Options
+	jobClock       func() time.Time
 }
 
 func New(service collectorService, calendar *tradingcalendar.Calendar, logger *slog.Logger, options ...Options) (*Scheduler, error) {
@@ -107,6 +125,7 @@ func New(service collectorService, calendar *tradingcalendar.Calendar, logger *s
 		config.ProxyPrewarmEnabled = provided.ProxyPrewarmEnabled
 		config.LimitUpArchiveEnabled = provided.LimitUpArchiveEnabled
 		config.THSAccountDataEnabled = provided.THSAccountDataEnabled
+		config.BarkURL = strings.TrimSpace(provided.BarkURL)
 	}
 	owner := strings.TrimSpace(config.InstanceID)
 	if owner == "" {
@@ -126,6 +145,7 @@ func New(service collectorService, calendar *tradingcalendar.Calendar, logger *s
 		running:   make(map[string]bool),
 		lastKeys:  make(map[string]struct{}),
 		options:   config,
+		jobClock:  time.Now,
 	}, nil
 }
 
@@ -180,6 +200,23 @@ func (s *Scheduler) startDueJobs(ctx context.Context, now time.Time) {
 
 func (s *Scheduler) enqueueReplayableJobs(ctx context.Context, now time.Time) {
 	tradeDate := now.Format("2006-01-02")
+	// Relations are actual daily observations, including non-trading days.
+	// The single durable job can resume a failed morning at lunch or at night.
+	relationAt := parseShanghaiTime(tradeDate, "07:00", now)
+	if s.kindEnabled("relations") && !relationAt.After(now) {
+		if err := s.jobs.EnsureScheduledJob(ctx, newScheduledJob("relations", relationAt, tradeDate)); err != nil {
+			s.logger.Error("enqueue daily relations", "trade_date", tradeDate, "error", err)
+		}
+	}
+	prewarmAt := parseShanghaiTime(tradeDate, "06:55", now)
+	if s.kindEnabled("proxy-prewarm-relations") && !prewarmAt.After(now) {
+		job := newScheduledJob("proxy-prewarm-relations", prewarmAt, tradeDate)
+		if !s.isPrewarmExpired(job, now) {
+			if err := s.jobs.EnsureScheduledJob(ctx, job); err != nil {
+				s.logger.Error("enqueue relation prewarm", "trade_date", tradeDate, "error", err)
+			}
+		}
+	}
 	if !s.calendar.IsTradingDay(now) {
 		return
 	}
@@ -188,14 +225,13 @@ func (s *Scheduler) enqueueReplayableJobs(ctx context.Context, now time.Time) {
 		at   string
 	}{
 		{"cleanup", "09:00"}, {"maintenance", "09:05"},
-		{"relations", "07:00"}, {"relations", "07:30"}, {"relations", "08:00"},
 		{"end-of-day-industry", "16:30"}, {"end-of-day-industry", "16:35"}, {"end-of-day-industry", "16:40"},
 		{"end-of-day-concept", "16:30"}, {"end-of-day-concept", "16:35"}, {"end-of-day-concept", "16:40"},
 		{"end-of-day-stock", "16:30"}, {"end-of-day-stock", "16:35"}, {"end-of-day-stock", "16:40"},
 		{"end-of-day-events", "16:30"}, {"end-of-day-events", "16:35"}, {"end-of-day-events", "16:40"},
 		{"ths-focus", "16:45"},
 		{"ths-account-data", "16:50"}, {"ths-account-data", "17:10"}, {"ths-account-data", "17:50"},
-		{"stock-kline", "17:00"}, {"stock-kline", "17:30"}, {"stock-kline", "20:00"},
+		{"weekly-kline", "18:00"},
 	}
 	for _, plan := range plans {
 		if !s.kindEnabled(plan.kind) {
@@ -216,15 +252,10 @@ func (s *Scheduler) enqueueReplayableJobs(ctx context.Context, now time.Time) {
 			kind  string
 			clock string
 		}{
-			{"proxy-prewarm-relations", "06:55"},
-			{"proxy-prewarm-relations", "07:25"},
-			{"proxy-prewarm-relations", "07:55"},
 			{"proxy-prewarm-boards", "09:26"},
 			{"proxy-prewarm-boards", "12:56"},
 			{"proxy-prewarm-end-of-day", "16:25"},
-			{"proxy-prewarm-stock-kline", "16:55"},
-			{"proxy-prewarm-stock-kline", "17:25"},
-			{"proxy-prewarm-stock-kline", "19:55"},
+			{"proxy-prewarm-stock-kline", "17:55"},
 		}
 		for _, prewarmPlan := range prewarmPlans {
 			if !s.kindEnabled(prewarmPlan.kind) {
@@ -260,12 +291,13 @@ func (s *Scheduler) check(ctx context.Context, current time.Time) {
 	s.startEvents(ctx, current)
 	s.startThsFocus(ctx, current)
 	s.startThsAccountData(ctx, current)
+	s.startStorageArchive(ctx, current)
 	s.checkPrewarm(ctx, current)
 	kind := jobKind(current)
 	if kind == "ths-account-data" {
 		return
 	}
-	if kind == "" || kind != "cleanup" && kind != "maintenance" && !s.calendar.IsTradingDay(current) {
+	if kind == "" || kind != "cleanup" && kind != "maintenance" && kind != "relations" && !s.calendar.IsTradingDay(current) {
 		return
 	}
 	if !s.kindEnabled(kind) {
@@ -293,6 +325,15 @@ func (s *Scheduler) startEvents(ctx context.Context, current time.Time) {
 		return
 	}
 	s.startJob(ctx, "end-of-day-events", current, current.Format("2006-01-02"))
+}
+
+// startStorageArchive runs verified hot-to-cold archival after the post-close
+// collection window. The Python archiver owns copy/verify/commit/delete.
+func (s *Scheduler) startStorageArchive(ctx context.Context, current time.Time) {
+	if current.Hour() != 20 || current.Minute() != 30 || !s.calendar.IsTradingDay(current) {
+		return
+	}
+	s.startJob(ctx, "storage-archive", current, current.Format("2006-01-02"))
 }
 
 // startThsFocus enqueues the standalone THS focus supplement after the
@@ -336,10 +377,13 @@ func (scheduler *Scheduler) checkPrewarm(ctx context.Context, current time.Time)
 	if !scheduler.options.ProxyPrewarmEnabled {
 		return
 	}
-	if !scheduler.calendar.IsTradingDay(current) {
+	prewarmKind := prewarmJobKind(current)
+	if prewarmKind != "proxy-prewarm-relations" && !scheduler.calendar.IsTradingDay(current) {
 		return
 	}
-	prewarmKind := prewarmJobKind(current)
+	if prewarmKind == "proxy-prewarm-stock-kline" && current.Weekday() != time.Friday {
+		return
+	}
 	if prewarmKind == "" || !scheduler.kindEnabled(prewarmKind) {
 		return
 	}
@@ -348,6 +392,10 @@ func (scheduler *Scheduler) checkPrewarm(ctx context.Context, current time.Time)
 
 type thsAccountCollector interface {
 	CollectThsAccountData(ctx context.Context, runAt time.Time) error
+}
+
+type storageArchiver interface {
+	ArchiveCompletedIntraday(context.Context, time.Time) error
 }
 
 func (s *Scheduler) kindEnabled(kind string) bool {
@@ -378,7 +426,7 @@ func (s *Scheduler) kindEnabled(kind string) bool {
 		case "proxy-prewarm-boards":
 			return s.kindEnabled("minute")
 		case "proxy-prewarm-stock-kline":
-			return s.kindEnabled("stock-kline")
+			return s.kindEnabled("weekly-kline")
 		case "proxy-prewarm-end-of-day":
 			if _, disabled := s.options.DisabledKinds["end-of-day"]; disabled {
 				return false
@@ -393,6 +441,11 @@ func (s *Scheduler) kindEnabled(kind string) bool {
 		default:
 			return true
 		}
+	}
+	// Historic per-day kline jobs may still exist in the durable queue.
+	// Prices now run only through the independent weekly-kline job.
+	if kind == "stock-kline" {
+		return false
 	}
 	return true
 }
@@ -519,9 +572,8 @@ func (s *Scheduler) release(lane, key string, current time.Time) {
 }
 
 func (s *Scheduler) runJob(parent context.Context, job ScheduledJob, current time.Time) {
-	startedAt := time.Now().UTC()
-	// Claiming a queued job can be delayed by the database. Enforce the
-	// morning cutoff against actual execution time, not the old tick time.
+	startedAt := s.jobClock().UTC()
+	// A delayed claim must use the actual market window, not an old tick.
 	deadline, err := s.executionDeadline(job, startedAt)
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
@@ -531,15 +583,22 @@ func (s *Scheduler) runJob(parent context.Context, job ScheduledJob, current tim
 			s.logger.Info("scheduled relation sync starting", "trade_date", job.TradeDate,
 				"planned_at", job.PlannedAt, "started_at", startedAt, "deadline", deadline, "attempt", job.AttemptCount)
 		}
-		err = s.executeJob(ctx, job, current)
+		executionAt := current
+		if job.Kind == "relations" || job.Kind == "proxy-prewarm-relations" {
+			executionAt = startedAt.In(s.location)
+		}
+		err = s.executeJob(ctx, job, executionAt)
 	}
-	finishedAt := time.Now().UTC()
+	finishedAt := s.jobClock().UTC()
 	job.DurationMS = finishedAt.Sub(startedAt).Milliseconds()
 	switch {
-	case errors.Is(err, errRelationWindowClosed):
+	case errors.Is(err, errRelationDateClosed), errors.Is(err, errLegacyRelationJob):
 		job.Status = JobSkipped
-		job.LastErrorCode, job.LastError = "outside_relation_window", err.Error()
+		job.LastErrorCode, job.LastError = "obsolete_relation_job", err.Error()
 		job.RetryAt = nil
+	case errors.Is(err, errRelationWindowClosed):
+		job.Status = JobFailed
+		job.LastErrorCode, job.LastError = "outside_relation_window", err.Error()
 	case errors.Is(err, errPrewarmWindowClosed):
 		job.Status = JobSkipped
 		job.LastErrorCode, job.LastError = "outside_prewarm_window", err.Error()
@@ -556,15 +615,27 @@ func (s *Scheduler) runJob(parent context.Context, job ScheduledJob, current tim
 	if job.Status == JobFailed {
 		policy := policyFor(job.Kind)
 		retryAt := finishedAt.Add(policy.retryAfter)
-		_, retryErr := s.executionDeadline(job, retryAt)
-		if job.AttemptCount < policy.maxAttempts && retryErr == nil {
-			job.RetryAt = &retryAt
-		} else {
+		if job.AttemptCount >= policy.maxAttempts {
 			job.RetryAt = nil
+		} else if job.Kind == "relations" {
+			if errors.Is(err, errRelationWindowClosed) {
+				retryAt = finishedAt
+			}
+			job.RetryAt = s.nextRelationRetry(job.TradeDate, retryAt)
+		} else {
+			_, retryErr := s.executionDeadline(job, retryAt)
+			if retryErr == nil {
+				job.RetryAt = &retryAt
+			} else {
+				job.RetryAt = nil
+			}
 		}
 	}
 	if err := s.jobs.FinishScheduledJob(context.WithoutCancel(ctx), job); err != nil {
 		s.logger.Error("finish scheduled job", "kind", job.Kind, "job_key", job.JobKey, "error", err)
+	}
+	if job.Status == JobFailed && job.AttemptCount >= policyFor(job.Kind).maxAttempts {
+		s.notifyBark(context.WithoutCancel(ctx), job)
 	}
 	if job.Status == JobSkipped {
 		s.logger.Warn("scheduled job skipped", "kind", job.Kind, "trade_date", job.TradeDate,
@@ -575,18 +646,44 @@ func (s *Scheduler) runJob(parent context.Context, job ScheduledJob, current tim
 	}
 }
 
+func (s *Scheduler) notifyBark(ctx context.Context, job ScheduledJob) {
+	if s.options.BarkURL == "" {
+		return
+	}
+	body := fmt.Sprintf("ShadowFlow 任务最终失败\n任务: %s\n交易日: %s\n尝试: %d/%d\n错误: %s",
+		job.Kind, job.TradeDate, job.AttemptCount, policyFor(job.Kind).maxAttempts, job.LastError)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.options.BarkURL,
+		strings.NewReader(body))
+	if err != nil {
+		s.logger.Error("build Bark notification", "kind", job.Kind, "error", err)
+		return
+	}
+	request.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	client := &http.Client{Timeout: 10 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		s.logger.Error("send Bark notification", "kind", job.Kind, "error", err)
+		return
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		s.logger.Error("Bark notification rejected", "kind", job.Kind, "status", response.StatusCode)
+	}
+}
+
 func (s *Scheduler) executionDeadline(job ScheduledJob, startedAt time.Time) (time.Time, error) {
 	deadline := startedAt.Add(policyFor(job.Kind).timeout)
 	if strings.HasPrefix(job.Kind, "proxy-prewarm-") && s.isPrewarmExpired(job, startedAt) {
 		return deadline, errPrewarmWindowClosed
 	}
 	if job.Kind == "relations" || job.Kind == "proxy-prewarm-relations" {
-		cutoff, parseErr := time.ParseInLocation("2006-01-02 15:04", job.TradeDate+" 09:15", s.location)
-		if parseErr != nil {
-			return deadline, fmt.Errorf("invalid relation trade date: %w", parseErr)
+		if job.Kind == "relations" && job.JobKey != "" && job.JobKey != relationDailyJobKey(job.TradeDate) {
+			return deadline, errLegacyRelationJob
 		}
-		if !startedAt.Before(cutoff) {
-			return deadline, errRelationWindowClosed
+		cutoff, err := s.relationWindowEnd(job.TradeDate, startedAt)
+		if err != nil {
+			return deadline, err
 		}
 		if cutoff.Before(deadline) {
 			deadline = cutoff
@@ -605,6 +702,9 @@ func (s *Scheduler) executeJob(ctx context.Context, job ScheduledJob, current ti
 		// before deriving the requested date and minute.
 		return s.collector.CollectBoards(ctx, job.PlannedAt.In(s.location))
 	case "end-of-day":
+		if sealer, ok := s.collector.(fundingSealer); ok {
+			return sealer.SealEndOfDayFunding(ctx, tradeDate)
+		}
 		if part, ok := s.collector.(archivePartCollector); ok {
 			for _, rankType := range []graymarket.RankType{graymarket.RankIndustry, graymarket.RankConcept, graymarket.RankStock} {
 				if !s.kindEnabled(endOfDayPartKind(rankType)) {
@@ -687,6 +787,12 @@ func (s *Scheduler) executeJob(ctx context.Context, job ScheduledJob, current ti
 		return account.CollectThsAccountData(ctx, parseShanghaiTime(tradeDate, "16:50", current))
 	case "cleanup":
 		return s.collector.CleanupArchivedIntraday(ctx, tradeDate)
+	case "storage-archive":
+		archive, ok := s.collector.(storageArchiver)
+		if !ok {
+			return nil
+		}
+		return archive.ArchiveCompletedIntraday(ctx, current)
 	case "maintenance":
 		_, err := s.collector.Maintain(ctx, current, s.options.SuccessRunRetentionDays, s.options.FailureRunRetentionDays)
 		return err
@@ -707,7 +813,28 @@ func (s *Scheduler) executeJob(ctx context.Context, job ScheduledJob, current ti
 			return fmt.Errorf("%w: end-of-day archive for %s", errDependencyUnavailable, tradeDate)
 		}
 		return s.collector.CollectStockKlines(ctx, parseShanghaiTime(tradeDate, "16:15", current))
+	case "weekly-kline":
+		klineRange, ok := s.collector.(weeklyKlineCollector)
+		if !ok {
+			return fmt.Errorf("weekly kline collector is unavailable")
+		}
+		to, err := time.ParseInLocation("2006-01-02", tradeDate, s.location)
+		if err != nil {
+			return err
+		}
+		failedStocks, incompleteDates, err := klineRange.CollectWeeklyStockKlineRange(ctx, previousMonday(to), weeklyKlineEnd(to))
+		if err != nil {
+			return err
+		}
+		if failedStocks > 0 || len(incompleteDates) > 0 {
+			return fmt.Errorf("weekly kline archive incomplete: failed_stocks=%d incomplete_dates=%v",
+				failedStocks, incompleteDates)
+		}
+		return nil
 	case "relations":
+		if _, err := s.executionDeadline(job, current); err != nil {
+			return err
+		}
 		exists, err := s.collector.HasStockBoardRelations(ctx, tradeDate)
 		if err != nil {
 			return err
@@ -765,7 +892,11 @@ func (s *Scheduler) recoverLatestEvents(ctx context.Context, current time.Time) 
 
 func (s *Scheduler) recoverArchive(ctx context.Context, tradeDate string, current time.Time) error {
 	var combined error
-	if part, ok := s.collector.(archivePartCollector); ok {
+	if progress, ok := s.collector.(endOfDayProgressCollector); ok {
+		if err := progress.RecoverEndOfDayProgress(ctx, parseShanghaiTime(tradeDate, "16:30", current)); err != nil {
+			combined = errors.Join(combined, fmt.Errorf("recover funding archive: %w", err))
+		}
+	} else if part, ok := s.collector.(archivePartCollector); ok {
 		for _, rankType := range []graymarket.RankType{graymarket.RankIndustry, graymarket.RankConcept, graymarket.RankStock} {
 			if !s.kindEnabled(endOfDayPartKind(rankType)) {
 				continue
@@ -847,6 +978,22 @@ func parseShanghaiTime(tradeDate, clock string, fallback time.Time) time.Time {
 	return value
 }
 
+func previousMonday(day time.Time) time.Time {
+	offset := (int(day.Weekday()) + 6) % 7
+	return time.Date(day.Year(), day.Month(), day.Day()-offset, 0, 0, 0, 0, day.Location())
+}
+
+func weeklyKlineEnd(day time.Time) time.Time {
+	switch day.Weekday() {
+	case time.Saturday:
+		return day.AddDate(0, 0, -1)
+	case time.Sunday:
+		return day.AddDate(0, 0, -2)
+	default:
+		return day
+	}
+}
+
 func jobLane(kind string) string {
 	if strings.HasPrefix(kind, "proxy-prewarm-") {
 		return "proxy-prewarm"
@@ -857,6 +1004,8 @@ func jobLane(kind string) string {
 	case "relations":
 		return "relations"
 	case "maintenance":
+		return "maintenance"
+	case "storage-archive":
 		return "maintenance"
 	case "end-of-day-industry", "end-of-day-concept", "end-of-day-stock":
 		return "archive"
@@ -878,16 +1027,15 @@ func jobKind(current time.Time) string {
 	case current.Hour() == 16 && current.Minute() == 50,
 		current.Hour() == 17 && (current.Minute() == 10 || current.Minute() == 50):
 		return "ths-account-data"
-	case current.Hour() == 17 && current.Minute() == 0,
-		current.Hour() == 17 && current.Minute() == 30,
-		current.Hour() == 20 && current.Minute() == 0:
-		return "stock-kline"
+	case current.Weekday() == time.Friday && current.Hour() == 18 && current.Minute() == 0:
+		return "weekly-kline"
 	case current.Hour() == 9 && current.Minute() == 0:
 		return "cleanup"
 	case current.Hour() == 9 && current.Minute() == 5:
 		return "maintenance"
-	case current.Hour() == 7 && (current.Minute() == 0 || current.Minute() == 30),
-		current.Hour() == 8 && current.Minute() == 0:
+	case current.Hour() == 20 && current.Minute() == 30:
+		return "storage-archive"
+	case current.Hour() == 7 && current.Minute() == 0:
 		return "relations"
 	default:
 		return ""
@@ -904,18 +1052,14 @@ const prewarmExpiryWindow = 10 * time.Minute
 func prewarmJobKind(current time.Time) string {
 	currentHour, currentMinute := current.Hour(), current.Minute()
 	switch {
-	case currentHour == 6 && currentMinute == 55,
-		currentHour == 7 && currentMinute == 25,
-		currentHour == 7 && currentMinute == 55:
+	case currentHour == 6 && currentMinute == 55:
 		return "proxy-prewarm-relations"
 	case currentHour == 9 && currentMinute == 26,
 		currentHour == 12 && currentMinute == 56:
 		return "proxy-prewarm-boards"
 	case currentHour == 16 && currentMinute == 25:
 		return "proxy-prewarm-end-of-day"
-	case currentHour == 16 && currentMinute == 55,
-		currentHour == 17 && currentMinute == 25,
-		currentHour == 19 && currentMinute == 55:
+	case currentHour == 17 && currentMinute == 55:
 		return "proxy-prewarm-stock-kline"
 	default:
 		return ""
@@ -1013,6 +1157,9 @@ func (scheduler *Scheduler) isPrewarmTargetCompleted(ctx context.Context, kind, 
 }
 
 func jobKey(current time.Time, kind, tradeDate string) string {
+	if kind == "relations" {
+		return relationDailyJobKey(tradeDate)
+	}
 	return current.Format("2006-01-02T15:04") + ":" + kind + ":" + tradeDate
 }
 

@@ -2,8 +2,9 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, CalendarDays, Check, ChevronLeft, ChevronRight, Info, Server } from 'lucide-react'
 
 import type { CollectionRun, DailyArchiveManifest, QualitySummary, StockArchiveQuality } from '../api/types'
-import { collectionRunLabel, isStockDailyKlineComplete, isStockKlineComplete } from '../qualityStatus'
+import { collectionRunLabel } from '../qualityStatus'
 import { LimitUpArchivePanel } from './LimitUpArchivePanel'
+import { RelationQualityPanel } from './RelationQualityPanel'
 
 type BoardType = 'industry' | 'concept'
 
@@ -34,25 +35,19 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
   error: Error | null
 }) {
   const [runPage, setRunPage] = useState(1)
-  const runPages = Math.ceil(runs.length / RUN_PAGE_SIZE)
-  const pageRuns = runs.slice((runPage - 1) * RUN_PAGE_SIZE, runPage * RUN_PAGE_SIZE)
+  const archiveRuns = runs.filter((run) => !['minute_work', 'stock_kline_5m'].includes(run.snapshot_kind))
+  const runPages = Math.ceil(archiveRuns.length / RUN_PAGE_SIZE)
+  const pageRuns = archiveRuns.slice((runPage - 1) * RUN_PAGE_SIZE, runPage * RUN_PAGE_SIZE)
   useEffect(() => setRunPage(1), [date])
   useEffect(() => setRunPage((current) => Math.max(1, Math.min(current, runPages || 1))), [runPages])
   // `||` instead of `??`: an expected_points of 0 would divide to NaN and
   // emit an invalid width style.
   const expectedPoints = stockQuality?.expected_points || 48
   const expectedStocks = stockQuality?.expected_stocks ?? 0
-  const expectedKlineStocks = stockQuality?.expected_kline_stocks ?? 0
   const moneyOK = expectedStocks > 0 && stockQuality?.money_rows === expectedStocks * expectedPoints
-  // A zero expectation is only complete when the archive manifest explicitly
-  // says this date was sealed. The API returns a zero-value quality object for
-  // dates without a row, so checking Boolean(stockQuality) is not sufficient.
-  const klineOK = isStockKlineComplete(stockQuality, manifest)
   const closeOK = expectedStocks > 0 && stockQuality?.daily_close_rows === expectedStocks
-  const dailyKOK = isStockDailyKlineComplete(stockQuality, manifest)
-  const stockAllOK = moneyOK && klineOK && closeOK && dailyKOK
+  const stockAllOK = moneyOK && closeOK
   const moneyPoints = expectedStocks ? Math.floor((stockQuality?.money_rows ?? 0) / expectedStocks) : 0
-  const klineStocks = stockQuality?.kline_stocks ?? 0
 
   return (
     <section className="quality-page">
@@ -60,7 +55,7 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
         <div>
           <p className="eyebrow">运行记录</p>
           <h1>采集质量</h1>
-          <span className="subline">检查盘中 240 点，以及盘后资金、行情、涨跌停事件和完整日终截面的长期归档。</span>
+          <span className="subline">查看板块、概念与个股的日终资金归档、涨跌停事件和成分同步状态。</span>
         </div>
         <label className="date-picker">
           <CalendarDays size={15} />
@@ -69,6 +64,7 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
       </div>
 
       <LimitUpArchivePanel date={date} scope={limitUpScope} onScopeChange={setLimitUpScope} />
+      <RelationQualityPanel date={date} />
 
       {error ? (
         <InlineNotice text="采集质量读取失败，请检查后端服务后重试。" />
@@ -80,23 +76,21 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
           <div className="quality-grid">
             {(['industry', 'concept'] as BoardType[]).map((type) => {
               const item = quality.find((row) => row.rank_type === type)
-              const minutePct = item ? Math.round(item.collected_minutes / Math.max(1, item.expected_minutes) * 100) : 0
               const researchPct = item ? Math.round(item.collected_research_snapshots / Math.max(1, item.expected_research_snapshots) * 100) : 0
               const boardCloseOK = item?.collected_daily_close_snapshots === item?.expected_daily_close_snapshots && Boolean(item?.expected_daily_close_snapshots)
-              const allOK = minutePct === 100 && researchPct === 100 && boardCloseOK
+              const closeRows = type === 'industry' ? manifest?.industry_close_rows ?? 0 : manifest?.concept_close_rows ?? 0
+              const moneyRows = type === 'industry' ? manifest?.industry_money_rows ?? 0 : manifest?.concept_money_rows ?? 0
+              const expectedMoneyRows = closeRows * (item?.expected_research_snapshots ?? 48)
+              const moneyCoverageOK = expectedMoneyRows > 0 && moneyRows === expectedMoneyRows
+              const allOK = researchPct === 100 && boardCloseOK && moneyCoverageOK
               return (
                 <article className="quality-card" key={type}>
                   <div className="quality-card-head">
                     <span className="type-tag">{BOARD_LABELS[type]}</span>
                     <span className={allOK ? 'ok-label' : 'warn-label'}>
                       {allOK ? <Check size={14} /> : <AlertTriangle size={14} />}
-                      {researchPct}%
+                      {allOK ? '完整' : '待完成'}
                     </span>
-                  </div>
-                  <div className="quality-metric">
-                    <span>盘中分钟</span>
-                    <strong>{item?.collected_minutes ?? 0}<small> / {item?.expected_minutes ?? 240}</small></strong>
-                    <div className="progress"><i style={{ width: `${Math.min(minutePct, 100)}%` }} /></div>
                   </div>
                   <div className="quality-metric">
                     <span>五分钟资金点</span>
@@ -109,14 +103,14 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
                     <div className="progress"><i style={{ width: boardCloseOK ? '100%' : '0%' }} /></div>
                   </div>
                   <div className="missing-list">
-                    {!item ? '该交易日暂无归档数据' : item.missing_daily_close_snapshots?.length ? '日终截面缺失，盘中数据将继续保留' : item.missing_research_snapshots?.length ? `缺失资金点 ${item.missing_research_snapshots.slice(0, 5).join('、')}` : item.missing_minutes?.length ? `盘中缺失 ${item.missing_minutes.length} 个分钟点` : '盘中、资金及日终截面完整'}
+                    {!item ? '该交易日暂无归档数据' : item.missing_daily_close_snapshots?.length ? '日终截面缺失' : item.missing_research_snapshots?.length ? `缺失资金点 ${item.missing_research_snapshots.slice(0, 5).join('、')}` : !moneyCoverageOK ? `五分钟资金覆盖 ${formatNumber(moneyRows)} / ${formatNumber(expectedMoneyRows)} 行` : '五分钟资金及日终截面完整'}
                   </div>
                 </article>
               )
             })}
             <article className="quality-card">
               <div className="quality-card-head">
-                <span className="type-tag">个股</span>
+                <span className="type-tag">个股资金</span>
                 <span className={stockAllOK ? 'ok-label' : 'warn-label'}>
                   {stockAllOK ? <Check size={14} /> : <AlertTriangle size={14} />}
                   {stockAllOK ? '完整' : '待完成'}
@@ -128,27 +122,17 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
                 <div className="progress orange"><i style={{ width: moneyOK ? '100%' : `${Math.min(100, moneyPoints / expectedPoints * 100)}%` }} /></div>
               </div>
               <div className="quality-metric">
-                <span>五分钟行情 K（完整个股）</span>
-                <strong>{Math.min(klineStocks, expectedKlineStocks)}<small> / {expectedKlineStocks}</small></strong>
-                <div className="progress"><i style={{ width: klineOK ? '100%' : `${Math.min(100, klineStocks / Math.max(1, expectedKlineStocks) * 100)}%` }} /></div>
-              </div>
-              <div className="quality-metric">
                 <span>完整日终截面</span>
                 <strong>{closeOK ? 1 : 0}<small> / 1</small></strong>
                 <div className="progress"><i style={{ width: closeOK ? '100%' : '0%' }} /></div>
               </div>
-              <div className="quality-metric">
-                <span>日 K</span>
-                <strong>{dailyKOK ? 1 : 0}<small> / 1</small></strong>
-                <div className="progress"><i style={{ width: dailyKOK ? '100%' : '0%' }} /></div>
-              </div>
               <div className="missing-list">
-                {stockAllOK ? `${expectedStocks} 只资金与日终、${expectedKlineStocks} 只有成交个股行情完整` : '任一长期归档未完成时，盘中工作数据不会清理'}
+                {stockAllOK ? `${expectedStocks} 只个股资金曲线与日终截面完整` : '资金曲线或日终截面尚未完整'}
               </div>
             </article>
           </div>
           <section className="runs-section">
-            <div className="subsection-heading"><h2>最近运行</h2><span>{runs.length} 条</span></div>
+            <div className="subsection-heading"><h2>最近日终任务</h2><span>{archiveRuns.length} 条</span></div>
             <div className="run-table-wrap">
               <table className="run-table">
                 <thead>
@@ -168,7 +152,7 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
                   ))}
                 </tbody>
               </table>
-              {!runs.length && <EmptyState icon={<Server size={22} />} title="暂无运行记录" detail="选择一个已采集的交易日查看任务状态。" />}
+              {!archiveRuns.length && <EmptyState icon={<Server size={22} />} title="暂无日终任务" detail="选择一个已归档的交易日查看任务状态。" />}
             </div>
             {runPages > 1 && <Pagination page={runPage} pages={runPages} setPage={setRunPage} />}
           </section>
@@ -181,9 +165,8 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
 function ArchiveManifestPanel({ manifest }: { manifest?: DailyArchiveManifest }) {
   const complete = manifest?.status === 'complete'
   const persisted = Boolean(manifest?.updated_at)
-  const sources = manifest?.kline_source_counts ?? {}
   const hash = manifest?.code_set_sha256 ? `${manifest.code_set_sha256.slice(0, 12)}…${manifest.code_set_sha256.slice(-8)}` : '--'
-  return <section className="manifest-panel"><div className="manifest-heading"><div><span className="type-tag">每日归档清单</span><strong className={complete ? 'ok-label' : 'warn-label'}>{complete ? <Check size={14} /> : <AlertTriangle size={14} />}{complete ? `完整 · v${manifest?.revision_no ?? 0}` : '待完成'}</strong></div><span>{manifest?.updated_at ? `更新 ${formatTime(manifest.updated_at)}` : '暂无清单'}</span></div><div className="manifest-stats"><div><span>代码集合</span><strong>{formatNumber(manifest?.code_count ?? 0)}</strong></div><div><span>集合摘要</span><code title={manifest?.code_set_sha256}>{hash}</code></div><div><span>东财五分钟主源</span><strong>{formatNumber(sources.stock_kline_5m ?? 0)} 只</strong></div><div><span>历史241点合成</span><strong>{formatNumber(sources.stock_trends_1m_241 ?? 0)} 只</strong></div><div><span>同花顺五分钟备源</span><strong>{formatNumber(sources.ths_kline_5m_actual ?? 0)} 只</strong></div><div><span>历史未知来源</span><strong>{formatNumber(sources.unknown ?? 0)} 只</strong></div><div><span>解析口径</span><code>{manifest?.parser_version ?? '--'}</code></div></div>{!persisted ? <div className="manifest-pending"><Info size={13} />该交易日尚未生成归档清单</div> : manifest?.validation_errors?.length ? <div className="manifest-errors">{manifest.validation_errors.map((item, index) => <span key={`${index}-${item}`}><AlertTriangle size={13} />{item}</span>)}</div> : <div className="manifest-ok"><Check size={13} />三类日终截面、48 点资金曲线和个股行情覆盖均通过校验</div>}</section>
+  return <section className="manifest-panel"><div className="manifest-heading"><div><span className="type-tag">每日归档清单</span><strong className={complete ? 'ok-label' : 'warn-label'}>{complete ? <Check size={14} /> : <AlertTriangle size={14} />}{complete ? `完整 · v${manifest?.revision_no ?? 0}` : '待完成'}</strong></div><span>{manifest?.updated_at ? `更新 ${formatTime(manifest.updated_at)}` : '暂无清单'}</span></div><div className="manifest-stats"><div><span>代码集合</span><strong>{formatNumber(manifest?.code_count ?? 0)}</strong></div><div><span>集合摘要</span><code title={manifest?.code_set_sha256}>{hash}</code></div><div><span>解析口径</span><code>{manifest?.parser_version ?? '--'}</code></div></div>{!persisted ? <div className="manifest-pending"><Info size={13} />该交易日尚未生成归档清单</div> : manifest?.validation_errors?.length ? <div className="manifest-errors">{manifest.validation_errors.map((item, index) => <span key={`${index}-${item}`}><AlertTriangle size={13} />{item}</span>)}</div> : <div className="manifest-ok"><Check size={13} />资金归档清单校验通过</div>}</section>
 }
 
 function Pagination({ page, pages, setPage }: { page: number; pages: number; setPage: (value: number) => void }) {

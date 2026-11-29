@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -140,8 +141,16 @@ func (source staticIntradaySource) FetchIntradayToday(context.Context, string) (
 }
 
 type recordingLimitUpQuoteSource struct {
+	mu     sync.Mutex
 	codes  []string
 	quotes map[string]limitup.LiveQuote
+}
+
+func (source *recordingLimitUpQuoteSource) ReadLiveQuotes(_ context.Context, codes []string) (map[string]limitup.LiveQuote, error) {
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	source.codes = append([]string(nil), codes...)
+	return source.quotes, nil
 }
 
 type recordingLimitUpDarkMoneySource struct {
@@ -157,31 +166,6 @@ func (source *recordingLimitUpDarkMoneySource) ReadLiveDarkMoney(_ context.Conte
 		result[code] = limitup.LiveDarkMoney{Code: code, Available: true, DarkMoney: 1_000, SnapshotAt: at}
 	}
 	return result, nil
-}
-
-func (source *recordingLimitUpQuoteSource) ReadLiveQuotes(_ context.Context, codes []string) (map[string]limitup.LiveQuote, error) {
-	source.codes = append([]string(nil), codes...)
-	return source.quotes, nil
-}
-
-func TestTodayCandidateQuoteCodesIncludeEveryMainlineGroup(t *testing.T) {
-	result := limitup.TodayNetwork{
-		Candidates: []limitup.TodayCandidate{{Code: "000003"}},
-		MainlineCandidates: []limitup.TodayMainlineGroup{
-			{Candidates: []limitup.TodayCandidate{{Code: "000003"}, {Code: "000010"}}},
-			{Candidates: []limitup.TodayCandidate{{Code: "000020"}}},
-		},
-	}
-	codes := todayCandidateQuoteCodes(result)
-	expected := []string{"000003", "000010", "000020"}
-	if len(codes) != len(expected) {
-		t.Fatalf("unexpected quote codes: %+v", codes)
-	}
-	for index := range expected {
-		if codes[index] != expected[index] {
-			t.Fatalf("unexpected quote codes: %+v", codes)
-		}
-	}
 }
 
 func TestLimitUpTodayNetworkExcludesTodayFromHistory(testingT *testing.T) {
@@ -245,13 +229,24 @@ func TestLimitUpTodayNetworkExcludesTodayFromHistory(testingT *testing.T) {
 				{Code: "000002", Name: "乙", MarketID: 33, Reason: "机器人"},
 			},
 		}},
-		Tabs: []thsfocus.Tab{{
-			Name: "机器人", Rank: 1,
-			Stocks: []thsfocus.TabStock{
-				{Code: "000001", Name: "甲", MarketID: 33, Reason: "放量涨停", AbnormalReason: "机器人"},
-				{Code: "000002", Name: "乙", MarketID: 33, Reason: "放量涨停", AbnormalReason: "机器人"},
+		Tabs: []thsfocus.Tab{
+			{
+				Name: "机器人", Rank: 1,
+				Stocks: []thsfocus.TabStock{
+					{Code: "000001", Name: "甲", MarketID: 33, Reason: "放量涨停", AbnormalReason: "机器人"},
+					{Code: "000002", Name: "乙", MarketID: 33, Reason: "放量涨停", AbnormalReason: "机器人"},
+					{Code: "000003", Name: "丙", MarketID: 33, Reason: "放量涨停", AbnormalReason: "机器人"},
+				},
 			},
-		}},
+			{
+				// A second labeled universe member that never joins the mainline,
+				// so the robot theme does not cover the whole labeled universe.
+				Name: "备用题材", Rank: 2,
+				Stocks: []thsfocus.TabStock{
+					{Code: "000010", Name: "无关样本", MarketID: 33, Reason: "放量涨停"},
+				},
+			},
+		},
 		TabDateVerified: true,
 		Ladder:          []thsfocus.Level{},
 		Market:          json.RawMessage(`{"rise_fall":{"rise":100,"fall":200,"deuce":10,"limit_up":10,"limit_down":2}}`),
@@ -296,17 +291,17 @@ func TestLimitUpTodayNetworkExcludesTodayFromHistory(testingT *testing.T) {
 	var result struct {
 		Data limitup.TodayNetwork `json:"data"`
 		Meta struct {
-			SnapshotOnly            bool   `json:"snapshot_only"`
-			HistoryExcludesToday    bool   `json:"history_excludes_today"`
-			SnapshotFetchedAt       string `json:"snapshot_fetched_at"`
-			LiveDarkMoneyStatus     string `json:"live_dark_money_status"`
-			CandidateStaticCount    int    `json:"candidate_static_count"`
-			CandidateQuoteReadCount int    `json:"candidate_quote_read_count"`
-			CandidateCoarseBatches  int    `json:"candidate_coarse_batches"`
-			CandidateAnalyzeCalls   int    `json:"candidate_analyze_calls"`
-			DarkMoneyPoolCount      int    `json:"dark_money_pool_count"`
-			DarkMoneyRequestedCount int    `json:"dark_money_requested_count"`
-			DarkMoneyAvailableCount int    `json:"dark_money_available_count"`
+			SnapshotOnly            bool           `json:"snapshot_only"`
+			HistoryExcludesToday    bool           `json:"history_excludes_today"`
+			SnapshotFetchedAt       string         `json:"snapshot_fetched_at"`
+			LiveDarkMoneyStatus     string         `json:"live_dark_money_status"`
+			CandidateQuoteReadCount int            `json:"candidate_quote_read_count"`
+			DarkMoneyRequestedCount int            `json:"dark_money_requested_count"`
+			ScoreVersion            string         `json:"score_version"`
+			RankBasis               string         `json:"rank_basis"`
+			QuoteStatus             string         `json:"quote_status"`
+			CommonLimitUpDays       int            `json:"common_limit_up_days"`
+			ThemeCoverage           map[string]any `json:"theme_coverage"`
 		} `json:"meta"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
@@ -314,11 +309,12 @@ func TestLimitUpTodayNetworkExcludesTodayFromHistory(testingT *testing.T) {
 	}
 	if response.Code != http.StatusOK || result.Data.SealedCount != 3 || result.Data.HistoryAsOf != "2026-11-06" ||
 		result.Data.Coverage.ObservedDays != 3 || !result.Meta.SnapshotOnly || !result.Meta.HistoryExcludesToday ||
-		result.Meta.SnapshotFetchedAt == "" || result.Meta.LiveDarkMoneyStatus != "ready" ||
-		result.Meta.CandidateStaticCount != 1 || result.Meta.CandidateQuoteReadCount != 1 ||
-		result.Meta.CandidateCoarseBatches != 1 || result.Meta.CandidateAnalyzeCalls != 2 ||
-		result.Meta.DarkMoneyPoolCount != 1 ||
-		result.Meta.DarkMoneyRequestedCount != 1 || result.Meta.DarkMoneyAvailableCount != 1 {
+		result.Meta.SnapshotFetchedAt == "" || result.Meta.LiveDarkMoneyStatus != "disabled" ||
+		result.Meta.CandidateQuoteReadCount != 1 ||
+		result.Meta.DarkMoneyRequestedCount != 0 ||
+		result.Meta.ScoreVersion != "today-core-v2" || result.Meta.RankBasis != "live_events_local_history" ||
+		result.Meta.QuoteStatus != "ready" || result.Meta.CommonLimitUpDays != 3 ||
+		result.Meta.ThemeCoverage == nil {
 		testingT.Fatalf("unexpected today network result: %d %s", response.Code, response.Body.String())
 	}
 	for _, member := range result.Data.Members {
@@ -333,19 +329,22 @@ func TestLimitUpTodayNetworkExcludesTodayFromHistory(testingT *testing.T) {
 		testingT.Fatalf("unexpected today's core ranking: %+v", result.Data.Cores)
 	}
 	if len(result.Data.Candidates) != 1 || result.Data.Candidates[0].Code != "000003" ||
-		result.Data.Candidates[0].EffectiveLinks != 2 || !result.Data.Candidates[0].LiveAvailable ||
+		!result.Data.Candidates[0].LiveAvailable ||
 		result.Data.Candidates[0].LimitRatio != 10 || !result.Data.LiveCandidate || result.Data.LiveUnavailable {
 		testingT.Fatalf("unexpected non-sealed candidates: %+v", result.Data.Candidates)
+	}
+	if result.Data.Candidates[0].Score <= 0 || len(result.Data.Candidates[0].ThemeEvidence) != 1 {
+		testingT.Fatalf("the labeled candidate must carry direction evidence: %+v", result.Data.Candidates[0])
 	}
 	if len(quoteSource.codes) != 1 || quoteSource.codes[0] != "000003" {
 		testingT.Fatalf("live quotes must be requested for the final candidate only: %+v", quoteSource.codes)
 	}
-	if darkMoneySource.calls != 1 || len(darkMoneySource.codes) != 1 || darkMoneySource.codes[0] != "000003" {
-		testingT.Fatalf("today-core must call dark money once for the final candidate: calls=%d codes=%+v",
-			darkMoneySource.calls, darkMoneySource.codes)
+	if darkMoneySource.calls != 0 {
+		testingT.Fatalf("today-core v2 must not request dark money automatically: calls=%d", darkMoneySource.calls)
 	}
 	if len(result.Data.ThemeMainline) != 1 || result.Data.ThemeMainline[0].Code != "机器人" ||
-		result.Data.ThemeMainline[0].MemberCount != 2 {
+		result.Data.ThemeMainline[0].MemberCount != 2 ||
+		result.Data.ThemeMainline[0].Weight <= 0 || result.Data.ThemeMainline[0].Weight >= 1 {
 		testingT.Fatalf("unexpected THS theme mainline: %+v", result.Data.ThemeMainline)
 	}
 	for _, member := range result.Data.Members {

@@ -178,7 +178,7 @@ export interface paths {
                     /** @description 行业和概念读取 15:00 日终快照；个股读取收盘后采集并归一到 15:00 的完整榜单。 */
                     type?: "industry" | "concept" | "stock";
                     trade_date: components["parameters"]["TradeDate"];
-                    /** @description 不填时读取该交易日归档；revision_id 仅为兼容标识。 */
+                    /** @description 不填时读取该交易日当前数据。指定时只接受仍与当前主数据一致的封存版本；已被替代或封存后发生变动的版本返回 revision_not_materialized。 */
                     revision_id?: string;
                     q?: string;
                     sort?: "rank" | "name" | "code" | "dark_money" | "main_money_inflow" | "change_pct" | "dark_activity" | "open_price" | "high_price" | "low_price" | "close_price" | "previous_close" | "volume" | "turnover" | "turnover_rate" | "amplitude";
@@ -193,6 +193,8 @@ export interface paths {
             requestBody?: never;
             responses: {
                 200: components["responses"]["RankList"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
             };
         };
         put?: never;
@@ -252,7 +254,7 @@ export interface paths {
                 query: {
                     from: components["parameters"]["From"];
                     to: components["parameters"]["To"];
-                    /** @description 指定后按该归档标识对应的交易日返回完整 48 点。 */
+                    /** @description 指定后只读取仍与当前主数据一致的封存版本；已被替代或发生变动的版本不借用当前行冒充旧数据。 */
                     revision_id?: string;
                     interval?: "5m";
                 };
@@ -266,6 +268,8 @@ export interface paths {
             requestBody?: never;
             responses: {
                 200: components["responses"]["RankList"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
             };
         };
         put?: never;
@@ -395,7 +399,7 @@ export interface paths {
             parameters: {
                 query: {
                     trade_date: components["parameters"]["TradeDate"];
-                    /** @description 不填时读取当前个股五分钟联合数据。 */
+                    /** @description 不填时读取当前个股五分钟联合数据。指定后要求封存版本仍与主数据一致；旧版本的原始行没有物化副本时拒绝读取。 */
                     revision_id?: string;
                 };
                 header?: never;
@@ -414,7 +418,55 @@ export interface paths {
                     content: {
                         "application/json": {
                             data?: components["schemas"]["StockResearchPoint"][];
-                            meta?: Record<string, never>;
+                            meta?: components["schemas"]["StockResearchMeta"];
+                        };
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/relations/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 查询板块成分同步结果与最后成功截面
+         * @description 只读本地运行记录；查询截至 as_of 的成功和失败记录，不触发上游请求。无成功、旧截面和当前截面分别标记；日历覆盖不足时滞后交易日数为 null。
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description 截面日期；省略时使用服务当前的 Asia/Shanghai 日期 */
+                    as_of?: components["parameters"]["AsOf"];
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 最近成功、最近尝试与新鲜度 */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["RelationSyncStatus"];
+                            meta: components["schemas"]["RelationFreshnessMeta"];
                         };
                     };
                 };
@@ -449,7 +501,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description 当日关系变化；首次全量基线不重复展开为 added 事件 */
+                /** @description 当日关系变化及扫描结果；首次全量基线不展开为 added。仅成功扫描后的空列表表示无变更，失败或未执行时为 unknown。 */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -457,7 +509,7 @@ export interface paths {
                     content: {
                         "application/json": {
                             data?: components["schemas"]["StockBoardRelationChange"][];
-                            meta?: Record<string, never>;
+                            meta?: components["schemas"]["RelationChangesMeta"];
                         };
                     };
                 };
@@ -545,6 +597,8 @@ export interface paths {
                     };
                 };
                 400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
             };
         };
         put?: never;
@@ -612,7 +666,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description 归档标识、内容摘要和当前指针；同一交易日通常只有一条记录 */
+                /** @description 归档标识、不可变内容摘要和当前指针；重新封存不同内容时追加版本，不覆盖旧摘要。旧版本保留元数据，原始行只有当前主数据一份。 */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -664,7 +718,7 @@ export interface paths {
                     content: {
                         "application/json": {
                             data?: components["schemas"]["DailyFeature"][];
-                            meta?: Record<string, never>;
+                            meta?: components["schemas"]["DailyFeatureMeta"];
                         };
                     };
                 };
@@ -686,16 +740,21 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查询指定交易日可用的未来收益标签 */
+        /**
+         * 查询指定交易日的标签资格与诊断价格变化
+         * @description 默认只返回 qualified 标签。当前未接入公司行动，因此新生成的未复权价格变化不具有训练资格，正常查询返回空列表和明确原因；include_unqualified=true 可读取诊断值。horizon 按已覆盖的交易所日历计数，缺目标日数据时不跳到更晚日期。
+         */
         get: {
             parameters: {
                 query: {
                     trade_date: components["parameters"]["TradeDate"];
                     revision_id?: string;
-                    /** @description 兼容旧调用；目标数据按交易日主归档读取。 */
+                    /** @description 限定已绑定的目标封存版本。没有封存目标版本的诊断行其 target_revision_id 为空。 */
                     target_revision_id?: string;
                     type?: "industry" | "concept" | "stock";
                     horizon?: 1 | 3 | 5 | 10 | 20;
+                    /** @description 显式读取未通过公司行动校验或旧版标签，仅供诊断，不代表可用于训练。 */
+                    include_unqualified?: boolean;
                 };
                 header?: never;
                 path?: never;
@@ -703,7 +762,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description 未来收益、相对行业收益、最大有利/不利波动标签 */
+                /** @description 标签数据及资格状态。诊断极值只采样未来每日收盘，不表示盘中最大有利或不利收益。 */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -711,7 +770,7 @@ export interface paths {
                     content: {
                         "application/json": {
                             data?: components["schemas"]["FutureReturnLabel"][];
-                            meta?: Record<string, never>;
+                            meta?: components["schemas"]["FutureLabelMeta"];
                         };
                     };
                 };
@@ -1109,6 +1168,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/limit-up/stocks/{code}/dark-money": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 用户点选后查询单股五分钟累计暗盘
+         * @description 仅查询一只股票，不参与今日核心评分。未提供 at 时取今天最近已完成的五分钟桶，盘前无桶则直接返回 unavailable；历史日期须明确 at，未来日期或不合法时点在出站前拒绝。返回 reader 的真实数据时点，未用日终成交额计算盘中占比。读取失败不影响已有排名。
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description 省略时为上海当天。 */
+                    trade_date?: string;
+                    /** @description 上海交易时段09:35至11:30或13:05至15:00的五分钟桶终点；历史日期必填。 */
+                    at?: string;
+                };
+                header?: never;
+                path: {
+                    code: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 原始累计暗盘金额或明确的不可用状态 */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["LimitUpTodayDarkMoney"];
+                            meta: components["schemas"]["LimitUpTodayDarkMoneyMeta"];
+                        };
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                429: components["responses"]["Error"];
+                503: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/limit-up/today-network": {
         parameters: {
             query?: never;
@@ -1118,7 +1230,7 @@ export interface paths {
         };
         /**
          * 今日封板股票的联动核心
-         * @description 实时读取当前仍封住涨停的股票，在这些成员之间建立历史收盘封板共现子图，先把与今日成员历史高频共现、或命中今日涨停简图历史分类主线的未封板股票列为候选；再按“盘中确认满分且无风险折价”的理论上界分批读取盘中行情和自身历史，只有当前第 N 名不含暗盘的真实分严格高于所有未取数候选的上界加暗盘最大增量才停止，同分继续读取。粗筛结束后只对仍可能进入前 N 的少量候选请求一次暗盘资金；暗盘超时或部分失败时降级并标记状态，不阻塞整批；行情或自身历史不完整时明确失败。历史严格截止到今日之前最近一个完整归档日，今日快照与候选行情不写入历史，也不参与历史分母。结果依赖点击时的盘中快照，开板会使成员变化；共现为描述统计，不代表因果、带动或未来收益。
+         * @description 读取当前涨停、炸板、跌停三池，以当日事件和本地历史确定排名。题材强度采用固定区间；同一封板成员跨标签只贡献一份最强证据，历史增强要求双方在历史同日、同题材封板。历史事件截止今日之前，累计标签读取全部已存历史并报告覆盖范围。仅对最终 Top N 候选批量补普通行情，失败保留排名并标记 quote_status；刷新排名不请求暗盘、不读候选同分钟分位。三池按日期和 scope 缓存30秒并合并并发读取。结果是规则描述统计，未经收益回测，不表示因果或未来收益。
          */
         get: {
             parameters: {
@@ -1148,42 +1260,7 @@ export interface paths {
                     content: {
                         "application/json": {
                             data: components["schemas"]["LimitUpTodayNetwork"];
-                            meta?: {
-                                /** @constant */
-                                snapshot_only: true;
-                                /** @constant */
-                                history_excludes_today: true;
-                                /** Format: date-time */
-                                snapshot_fetched_at: string;
-                                /** @description 是否已把盘中行情应用到候选列表。 */
-                                live_candidates: boolean;
-                                /**
-                                 * @description 候选行情读取状态。
-                                 * @enum {string}
-                                 */
-                                live_quote_status: "disabled" | "empty" | "unavailable" | "partial" | "ready";
-                                /**
-                                 * @description 候选暗盘资金读取状态。
-                                 * @enum {string}
-                                 */
-                                live_dark_money_status: "disabled" | "empty" | "unavailable" | "partial" | "ready";
-                                /** @description 候选自身历史分位固定使用的交易日窗口。 */
-                                candidate_history_days: number;
-                                /** @description 进入理论排序的静态候选数。 */
-                                candidate_static_count: number;
-                                /** @description 粗筛实际读取盘中行情的候选数。 */
-                                candidate_quote_read_count: number;
-                                /** @description 粗筛读取行情和自身历史的批次数。 */
-                                candidate_coarse_batches: number;
-                                /** @description 候选重新打分次数，含粗筛窗口和最终暗盘重算；历史关系图只构建一次。 */
-                                candidate_analyze_calls: number;
-                                /** @description 粗筛后仍可能进入前 N、需要保留在最终池中的候选数。 */
-                                dark_money_pool_count: number;
-                                /** @description 最终实际请求暗盘资金的候选数。 */
-                                dark_money_requested_count: number;
-                                /** @description 暗盘资金实际返回可用的候选数。 */
-                                dark_money_available_count: number;
-                            };
+                            meta?: components["schemas"]["LimitUpTodayMeta"];
                         };
                     };
                 };
@@ -1243,6 +1320,173 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        RelationSyncRun: {
+            run_id: string;
+            /** Format: date */
+            trade_date: string;
+            /** @enum {string} */
+            status: "running" | "success" | "partial" | "failed" | "skipped";
+            board_count: number;
+            relation_count: number;
+            added_count: number;
+            removed_count: number;
+            baseline_built: boolean;
+            /** Format: date-time */
+            started_at: string;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** Format: int64 */
+            duration_ms: number;
+            error_code: string;
+            error_message: string;
+        };
+        RelationFailure: {
+            /** Format: date */
+            trade_date: string;
+            error_code: string;
+            error_message: string;
+            /** Format: date-time */
+            finished_at?: string | null;
+        };
+        RelationAttempt: components["schemas"]["RelationFailure"] & {
+            /** @enum {string} */
+            status: "running" | "success" | "partial" | "failed" | "skipped";
+        };
+        RelationSyncStatus: {
+            last_success?: components["schemas"]["RelationSyncRun"] | null;
+            last_run?: components["schemas"]["RelationSyncRun"] | null;
+            recent_runs: components["schemas"]["RelationSyncRun"][];
+            checkpoint?: components["schemas"]["RelationCheckpoint"] | null;
+        };
+        /** @description 当天尚未发布的完整板块进度；不同板块可能在当天不同时间观察，不是同一时点的快照。 */
+        RelationCheckpoint: {
+            /** Format: date */
+            trade_date: string;
+            catalog_sha256: string;
+            total_boards: number;
+            completed_boards: number;
+            relation_count: number;
+            /** Format: date-time */
+            first_observed_at?: string | null;
+            /** Format: date-time */
+            last_observed_at?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        RelationFreshnessMeta: {
+            /** Format: date */
+            as_of: string;
+            /**
+             * @description 截至 as_of 从未成功、同日成功、或仅有更早成功截面。
+             * @enum {string}
+             */
+            freshness: "no_data" | "current" | "stale";
+            /** Format: date */
+            last_success_trade_date?: string;
+            /** Format: date-time */
+            last_success_finished_at?: string | null;
+            /** @description 最后成功日至 as_of 的交易日数；日历未覆盖时为 null。 */
+            stale_trading_days: number | null;
+            stale_trading_days_available: boolean;
+            /** Format: date */
+            last_run_trade_date?: string;
+            /** @enum {string} */
+            last_run_status?: "running" | "success" | "partial" | "failed" | "skipped";
+            last_failure?: components["schemas"]["RelationFailure"] | null;
+        };
+        RelationChangesMeta: components["schemas"]["RelationFreshnessMeta"] & {
+            /** Format: date */
+            trade_date: string;
+            /** @enum {string} */
+            board_type?: "industry" | "concept" | "";
+            /** @enum {string} */
+            sync_status: "success" | "running" | "failed" | "no_run";
+            /** @enum {string} */
+            data_status: "changes" | "no_changes" | "unknown";
+            /** @description 当日已有成功扫描时，后续失败不撤销已经确认的变更。 */
+            has_successful_scan: boolean;
+            last_attempt?: components["schemas"]["RelationAttempt"] | null;
+        };
+        FutureLabelMeta: {
+            count: number;
+            /** Format: date */
+            trade_date: string;
+            /** @enum {string} */
+            rank_type?: "industry" | "concept" | "stock" | "";
+            /** @enum {integer} */
+            horizon: 0 | 1 | 3 | 5 | 10 | 20;
+            target_revision_id?: string;
+            include_unqualified: boolean;
+            /** @description 当前查询命中的未通过资格校验行数，可能被默认过滤。 */
+            unqualified_count: number;
+            /** @constant */
+            corporate_actions_available: false;
+            /** @constant */
+            return_basis: "unadjusted_close_price_change";
+            /** @constant */
+            extrema_basis: "daily_closes_only";
+            /** @constant */
+            training_ready: false;
+            /** @constant */
+            status: "corporate_actions_missing";
+        };
+        KlineValues: {
+            open_price: number;
+            high_price: number;
+            low_price: number;
+            close_price: number;
+            /**
+             * Format: int64
+             * @description 手，100股为1手。
+             */
+            volume: number;
+            /**
+             * Format: int64
+             * @description 元。
+             */
+            turnover: number;
+        };
+        KlineCorrection: {
+            /** Format: date-time */
+            snapshot_at: string;
+            reason: string;
+            evidence: string;
+            original: components["schemas"]["KlineValues"];
+            corrected: components["schemas"]["KlineValues"];
+        };
+        StockKlineQuality: {
+            /** Format: date */
+            trade_date: string;
+            /** Format: int64 */
+            market: number;
+            code: string;
+            source: string;
+            parser_version: string;
+            /** @enum {string} */
+            validation_status: "daily_ohlc_verified" | "daily_ohlc_corrected" | "daily_ohlc_unchecked" | "legacy_unverified";
+            /** @constant */
+            volume_unit: "lot_100_shares";
+            /** @enum {string} */
+            volume_basis: "supplier_reported" | "rounded_cumulative_minute_shares";
+            /** @description 同花顺各五分钟桶的原始股数，按48个桶顺序保留；无原始证据的桶为 null。 */
+            source_volume_shares?: (number | null)[];
+            corrections: components["schemas"]["KlineCorrection"][];
+            /** Format: date-time */
+            observed_at: string;
+        };
+        StockResearchMeta: {
+            /** Format: date */
+            trade_date: string;
+            stock_code: string;
+            /** @constant */
+            interval: "5m";
+            money_points: number;
+            kline_points: number;
+            revision_id: string;
+            /** @constant */
+            volume_unit: "lot_100_shares";
+            kline_quality: components["schemas"]["StockKlineQuality"][];
+        };
         ThsFocusArchive: {
             /** Format: date */
             trade_date: string;
@@ -1551,7 +1795,7 @@ export interface components {
             strongest_peer_code: string;
             strongest_peer_name: string;
             strongest_overlap_days: number;
-            /** @description 该股在回看窗口内积累的同花顺涨停简图分类标签，最多返回前 8 个；不是完整行业/概念成份。 */
+            /** @description 该股截至历史截止日的全部已存累计分类，展示最多8个；表示曾有涨停归因，不是当前有效行业/概念成分全集。 */
             theme_tags: components["schemas"]["LimitUpThemeTag"][];
             /** @description 与今日其他封板成员共享至少一个有效同花顺题材标签的成员数。 */
             theme_neighbor_count: number;
@@ -1596,23 +1840,128 @@ export interface components {
             candidates: components["schemas"]["LimitUpTodayCandidate"][];
             /** @description 统一候选结果集和每条实时主线内部保留的候选数量上限。 */
             candidate_limit: number;
+            /** @constant */
+            score_version: "today-core-v2";
+            /** @constant */
+            rank_basis: "live_events_local_history";
+            /** @enum {string} */
+            quote_status: "empty" | "disabled" | "ready" | "partial" | "failed";
+            /** Format: date-time */
+            quote_fetched_at?: string | null;
+            /** @description 行情适配器未提供来源时省略，不从调用顺序推断供应商。 */
+            quote_provider?: string;
+            /**
+             * @description 排名请求不读取暗盘；用户单股查询为独立请求。
+             * @constant
+             */
+            dark_money_requested_count: 0;
+            /** @description 历史事件窗口的完整采集日数。 */
+            common_limit_up_days: number;
+            theme_coverage?: components["schemas"]["LimitUpThemeCoverage"] | null;
             /** @description 兼容字段，当前为空；今日主线改用 theme_mainline。 */
             mainline_themes: components["schemas"]["LimitUpMainlineTheme"][];
-            /** @description 由当前封板成员的历史题材标签实时聚类出的多条题材主线；至少 2 只成员共享同一标签。个股优先使用同花顺涨停简图历史累计分类标签；没有有效历史标签时，使用本地东财概念/行业关系兜底，并按名称映射到可识别的同花顺题材。按成员核心度、标签 IDF、时效和封板质量加权，不使用历史标签近期度。不解析今日实时 reason，未分类/其他/无明确原因的分类不参与。 */
+            /** @description 至少两只当前封板成员共享的有效历史题材。优先使用同花顺累计分类，缺标签时用本地东财成分兜底；按固定区间的封板数量、集中度、封板质量和时效计分。所有方向参与评分，展示截断不改变分数；历史标签频次不加分。 */
             theme_mainline: components["schemas"]["LimitUpThemeCluster"][];
             /** @description 每条实时主线各自独立排名的候选组。主线之间不合并为单一主线，同一候选可出现在多个组中。 */
             mainline_candidates: components["schemas"]["LimitUpTodayMainlineGroup"][];
             /** @description 两条实时主线共享的当前封板成员；只描述交叉，不合并主线。 */
             mainline_intersections: components["schemas"]["LimitUpTodayMainlineIntersection"][];
-            /** @description 本次候选列表是否取得并应用了盘中行情。false时列表仅为历史观察。 */
+            /** @description 是否取得候选展示行情；行情始终不影响分数与排序。 */
             live_candidate: boolean;
             /** @description 已尝试读取候选行情，但至少一只候选或整批行情不可用。 */
             live_unavailable: boolean;
         };
+        LimitUpThemeCoverage: {
+            /** @description 已存累计分类的最早日期，无数据时为空。 */
+            first_date: string;
+            /** Format: date */
+            as_of: string;
+            /** @description 截至 as_of 至少有一个有效分类的股票数，不是全市场板块成员全集。 */
+            stock_count: number;
+        };
+        LimitUpTodayDarkMoney: {
+            code: string;
+            available: boolean;
+            /** @description 原始累计净额，元；不可用时省略，真实零和负值保留。 */
+            dark_money?: number;
+            /**
+             * Format: date-time
+             * @description 实际资金记录时点，可早于请求桶终点。
+             */
+            snapshot_at?: string;
+            /** Format: date-time */
+            fetched_at?: string;
+        };
+        LimitUpTodayDarkMoneyMeta: {
+            stock_code: string;
+            /** Format: date */
+            trade_date: string;
+            /** Format: date-time */
+            at: string | null;
+            /** @enum {string} */
+            status: "ready" | "unavailable" | "failed";
+            reason?: string;
+            /**
+             * @description 本次交给暗盘读取器的单股任务数；缓存命中也可能为1，不表示实际HTTP数。
+             * @enum {integer}
+             */
+            logical_reads: 0 | 1;
+            /** @constant */
+            logical_quote_work: 0;
+            physical_http_attempts: null;
+            /** @constant */
+            physical_http_attempts_known: false;
+            error?: string;
+        };
+        LimitUpTodayMeta: {
+            /** @constant */
+            snapshot_only: true;
+            /** @constant */
+            history_excludes_today: true;
+            /** Format: date-time */
+            snapshot_fetched_at: string;
+            live_candidates: boolean;
+            /** @enum {string} */
+            live_quote_status: "empty" | "disabled" | "ready" | "partial" | "failed";
+            /** @constant */
+            live_dark_money_status: "disabled";
+            /** @constant */
+            score_version: "today-core-v2";
+            /** @constant */
+            rank_basis: "live_events_local_history";
+            /** @enum {string} */
+            quote_status: "empty" | "disabled" | "ready" | "partial" | "failed";
+            /** Format: date-time */
+            quote_fetched_at?: string | null;
+            /** @description 无来源证据时为空或省略。 */
+            quote_provider?: string;
+            /** @description 本地历史标签截止日期，无历史时为空。 */
+            theme_as_of?: string;
+            theme_coverage?: components["schemas"]["LimitUpThemeCoverage"] | null;
+            common_limit_up_days: number;
+            /** @description 交给行情读取器的股票代码数，上限为最终候选数；不表示实际HTTP请求次数。 */
+            candidate_quote_read_count: number;
+            /** @constant */
+            dark_money_requested_count: 0;
+        };
+        LimitUpTodayThemeEvidence: {
+            code: string;
+            name: string;
+            /** @description 固定区间主线强度 M。 */
+            strength: number;
+            expected_seal_count?: number;
+            expected_available: boolean;
+            /** @description 合格的同题材共封边所覆盖的历史日期并集大小。 */
+            common_days: number;
+            /** @description 满足最少共同次数且不低于两次的历史关系数。 */
+            qualified_edges: number;
+            /** @description 单方向 E=M×(0.60+0.40H)，H=K/(K+5)。 */
+            contribution: number;
+        };
         LimitUpThemeTag: {
             code: string;
             name: string;
-            /** @description 窗口内该股进入该题材的天数；东财兜底标签固定为 1。 */
+            /** @description 当前读取范围内该股进入该题材的天数；今日核心使用全部已存累计历史，股票研究使用所选窗口。东财兜底标签固定为1；次数不用于今日候选加分。 */
             occurrences: number;
             /** @description 最近60个自然日内该股进入该题材的天数。 */
             recent_occurrences: number;
@@ -1639,8 +1988,13 @@ export interface components {
             name: string;
             /** @description 共享该题材的今日封板成员数。 */
             member_count: number;
-            /** @description 按核心度、标签 IDF、时效和封板质量衰减后的归一化主线权重；不使用历史标签近期度。 */
+            /** @description 固定区间强度 M=n/(n+3)×集中度×封板质量×时效；不除以当前最大值，保留弱题材、时效衰减和炸板扣减。集中度缺证据时须结合 concentration_available 解读。 */
             weight: number;
+            /** @description 同一可识别股票范围下的自然期望封板数 S×m/U；缺覆盖时省略。 */
+            expected_seal_count?: number;
+            /** @description max(0 */
+            concentration?: number;
+            concentration_available: boolean;
             /** @description 该主线成员标签的来源集合。 */
             sources: ("ths" | "eastmoney_concept" | "eastmoney_industry")[];
             /** @description 0到1的时效；e^(-Δt/90)+(1-e^(-Δt/90))×n/(n+5)，Δt 为当前封板成员最近一次封板距快照的交易分钟数，n 为当前仍封板且共享该题材的成员数，午休不计入，回封会刷新。 */
@@ -1721,7 +2075,7 @@ export interface components {
             core_name: string;
             overlap_days: number;
             heat_adjusted_overlap: number;
-            /** @description φ 相关系数，已扣除候选股与该成员各自的封板频率；0 表示无关联，越高表示越专门跟随该核心。 */
+            /** @description 二元事件 φ 描述统计，仅作共现诊断；0表示在当前样本中没有线性关联，不证明独立或因果。 */
             phi: number;
             /** Format: date */
             last_shared_date: string;
@@ -1730,11 +2084,11 @@ export interface components {
             code: string;
             name: string;
             market_type: string;
-            /** @description 0到100的候选分。主线组内使用该组的 mainline_fit；全局候选使用跨主线共振 mainline_score。有实时行情时=100×(30%盘中承接+40%主线项+20%历史特异性+10%关联覆盖)，再乘最多15%的风险折价；无实时行情时实时项退出，其余三项重新归一化。 */
+            /** @description 0到100的规则分。每条方向 E=M×(0.60+0.40H)，将 E 分摊到其封板成员 q=1-(1-E)^(1/n)；同一成员跨标签只保留最大 q，再按100×(1-∏(1-q))合成。炸板候选乘0.8。分数不使用候选实时行情、暗盘或自身涨停次数。 */
             score: number;
-            /** @description 0到1的多主线共振分，公式为 1 - ∏(1 - 单主线贴合)。同时命中多条主线时按独立证据叠加，收益递减，不再使用最强80%+次强20%。 */
+            /** @description 兼容展示字段，候选命中的最大单方向 E；最终总分按成员去重组合。 */
             mainline_score: number;
-            /** @description 0到1的单主线贴合分：主线权重 × (o+r)/(o+r+2)，其中o为历史出现次数、r为近60日出现次数。主线组内候选按该值计算。 */
+            /** @description 最大单方向 E；主线组内为该方向的 E，不按标签出现频次加分。 */
             mainline_fit: number;
             /** @description 该候选在当前主线组内的排名；全局候选为0。 */
             mainline_rank: number;
@@ -1742,13 +2096,19 @@ export interface components {
             mainline_codes: string[];
             /** @description 命中的实时主线数量；大于1表示该候选跨主线。 */
             cross_mainline_count: number;
-            /** @description 0到1的盘中承接确认分：启动承接30%+剩余空间20%+换手自身历史分位15%+量比10%+主力资金自身历史分位10%+暗盘资金自身历史分位15%；换手、主力和暗盘资金按该股最近20个交易日、同一5分钟时点的自身历史计算，量比直接使用东财自身基准值，样本不足的项退出并按可用项重新归一化；已触板但当前未封扣20%。暗盘只对粗筛后的少量候选请求，不参与每批粗筛。不奖励接近涨停，触板不是加分项。行情不可用时为0。 */
-            live_score: number;
-            /** @description 0到1的历史特异性分，来自按候选与今日核心φ相关系数、共现置信度和核心度加权的强度，并在本批候选中归一化；仅题材候选为0。 */
+            theme_evidence: components["schemas"]["LimitUpTodayThemeEvidence"][];
+            /** @description 当前在炸板池的候选折价20%，其他候选为0。 */
+            broken_discount: number;
+            /**
+             * @description 兼容字段；实时行情已经退出评分。
+             * @constant
+             */
+            live_score: 0;
+            /** @description 最大单方向 H=K/(K+5)，K是满足历史同日、同题材封板的合格边日期并集大小。 */
             history_score: number;
-            /** @description 0到1的执行风险安全度，1表示未命中风险规则；最终只作为最多15%的折价，不直接作为正分。 */
+            /** @description 展示用风险指标，不改变最终排名。 */
             risk_score: number;
-            /** @description 0到100的风险扣分，等于(1-risk_score)×100；0表示未命中风险规则，越高越需要人工复核。 */
+            /** @description 展示用风险指标，不作为候选总分扣分；实际炸板折价见 broken_discount。 */
             risk_penalty: number;
             /** @description 主线关联度：与最强 3 个今日成员的核心度加权 φ 均值，并按共现次数收缩稀疏样本；已扣除候选股自身封板频率。 */
             strength: number;
@@ -1776,7 +2136,7 @@ export interface components {
             /** @description 命中的有效题材主线标签，按共现次数/最近日期排序，最多 5 个；历史标签优先，缺失时可用东财关系兜底。 */
             theme_tags: components["schemas"]["LimitUpThemeTag"][];
             top_links: components["schemas"]["LimitUpCandidateLink"][];
-            /** @description 是否取得该候选的盘中行情。false时不能把历史分当作盘中确认。 */
+            /** @description 是否取得该候选的展示行情；无行情仍保留基于事件和本地证据的排名。 */
             live_available: boolean;
             /** @description 盘中涨跌幅，单位为百分点，7.5代表7.5%。 */
             change_percent?: number | null;
@@ -1788,22 +2148,22 @@ export interface components {
             main_net_inflow?: number | null;
             /** @description 主力净占比，单位为百分点，-7.15代表-7.15%。 */
             main_net_inflow_pct?: number | null;
-            /** @description 盘中暗盘资金累计净额，单位元；负值表示净流出。 */
+            /** @description 兼容字段；刷新排名不读取暗盘，单股按需资金由独立接口返回。 */
             dark_money?: number | null;
-            /** @description 暗盘资金净额占当日成交额的比例，单位为百分点。 */
+            /** @description 兼容字段，当前排名请求不计算。 */
             dark_money_pct?: number | null;
-            /** @description 该股当前换手率相对自身最近20个交易日同一5分钟时点历史的百分位，0到100；样本少于5日时不计算。 */
+            /** @description 兼容字段，同分钟分位已退出今日核心请求。 */
             turnover_percentile?: number | null;
-            /** @description 该股当前主力净占比相对自身最近20个交易日同一5分钟时点历史的百分位，0到100；样本少于5日时不计算。 */
+            /** @description 兼容字段，同分钟分位已退出今日核心请求。 */
             main_flow_percentile?: number | null;
-            /** @description 该股当前暗盘资金占成交额比例相对自身最近20个交易日同一5分钟时点历史的百分位，0到100；样本少于5日时不计算。 */
+            /** @description 兼容字段，同分钟分位已退出今日核心请求。 */
             dark_money_percentile?: number | null;
-            /** @description 本次参与换手自身历史分位的样本交易日数。 */
-            turnover_history_days: number;
-            /** @description 本次参与资金自身历史分位的样本交易日数。 */
-            main_flow_history_days: number;
-            /** @description 本次参与暗盘资金自身历史分位的样本交易日数。 */
-            dark_money_history_days: number;
+            /** @constant */
+            turnover_history_days: 0;
+            /** @constant */
+            main_flow_history_days: 0;
+            /** @constant */
+            dark_money_history_days: 0;
             /** @description 盘中成交额，单位元；低于2000万会触发低流动性风险提示。 */
             turnover_amount?: number | null;
             /** @description 距涨停空间，单位为百分点；创业板/科创板按20%、主板普通与主板ST按10%。 */
@@ -1812,7 +2172,7 @@ export interface components {
             limit_ratio: number;
             /** @description 盘中最高价是否触及按前收计算的涨停价。 */
             touched_limit: boolean;
-            /** @description 盘中行情缺失、追涨、已触板未封、距涨停空间不足、主力或暗盘资金净流出、资金处于自身历史后10%、换手处于自身历史前10%、量比过热、自身历史样本不足、ST、上市不足60日、低流动性等风险提示；存在提示不代表自动排除。 */
+            /** @description 盘中行情缺失、已触板未封、空间、量比、资金、ST、上市日和流动性等展示提示，不参与最终排名，也不代表自动排除。 */
             risk_flags: string[];
         };
         BoardQuoteMeta: {
@@ -1860,7 +2220,7 @@ export interface components {
             limit_up_stats_available?: boolean;
             /** @description 事件统计读取失败时的非致命提示。 */
             limit_up_stats_error?: string;
-        };
+        } & components["schemas"]["RelationFreshnessMeta"];
         FocusCondition: {
             /** @enum {string} */
             field: "turnover" | "turnover_rate" | "change_pct" | "control_coefficient" | "dark_money" | "regular_money" | "main_money_inflow" | "dark_activity" | "dark_inflow_ratio" | "rank" | "close_price" | "amplitude" | "volume" | "up_count" | "flat_count" | "down_count";
@@ -2264,27 +2624,54 @@ export interface components {
             intraday_reversal?: boolean;
             price_money_divergence?: boolean;
         };
-        FutureReturnLabel: {
-            signal_revision_id?: string;
-            target_revision_id?: string;
-            /** Format: date */
-            signal_date?: string;
-            /** Format: date */
-            target_date?: string;
-            /** @enum {integer} */
-            horizon?: 1 | 3 | 5 | 10 | 20;
-            /** @enum {string} */
-            rank_type?: "industry" | "concept" | "stock";
-            /** Format: int64 */
-            market?: number;
-            code?: string;
-            return_rate?: number;
-            relative_industry_return?: number | null;
-            max_favorable_return?: number;
-            max_adverse_return?: number;
-            label_version?: string;
+        DailyFeatureSet: {
+            revision_id: string;
+            trade_date: string;
+            feature_version: string;
+            /** @description 实际参与特征的连续归档链，遇缺失交易日即停止。 */
+            source_revisions: components["schemas"]["ArchiveRevision"][] | null;
+            /** @description 生成时交易所日历给出的预期窗口，含信号日，倒序最多60个交易日；缺归档日期也保留，用于检测后续补档引起的依赖变化。旧版本为空，需要明确重建。 */
+            calendar_window: string[] | null;
             /** Format: date-time */
-            generated_at?: string;
+            generated_at: string;
+        };
+        DailyFeatureMeta: {
+            count: number;
+            /** Format: date */
+            trade_date: string;
+            /** @enum {string} */
+            rank_type: "industry" | "concept" | "stock" | "";
+            feature_set: components["schemas"]["DailyFeatureSet"];
+        };
+        FutureReturnLabel: {
+            signal_revision_id: string;
+            target_revision_id: string;
+            /** Format: date */
+            signal_date: string;
+            /** Format: date */
+            target_date: string;
+            /** @enum {integer} */
+            horizon: 1 | 3 | 5 | 10 | 20;
+            /** @enum {string} */
+            rank_type: "industry" | "concept" | "stock";
+            /** Format: int64 */
+            market: number;
+            code: string;
+            /** @description 未通过资格校验时仅表示目标未复权收盘/信号未复权收盘-1，包含除权断点，不能当作持有收益。 */
+            return_rate: number;
+            /** @description 与行业价格变化之差，同样受 label_status 限定。 */
+            relative_industry_return?: number | null;
+            /** @description 未来已存在日收盘相对信号收盘的最大价格变化，仅采样收盘且受 label_status 限定。 */
+            max_favorable_return: number;
+            /** @description 未来已存在日收盘相对信号收盘的最小价格变化；不是使用最高/最低价的盘中极值。 */
+            max_adverse_return: number;
+            label_version: string;
+            /** @description qualified 才允许正常返回；legacy_unqualified 表示旧语义保留行，其余状态说明未复权或窗口/目标不完整。 */
+            label_status: string;
+            /** @description 信号日之后至目标日之间实际可用的日收盘数；小于 horizon 表示路径不完整。 */
+            path_close_days: number;
+            /** Format: date-time */
+            generated_at: string;
         };
         QualityEnvelope: {
             data?: {
@@ -2413,7 +2800,7 @@ export interface components {
             content: {
                 "application/json": {
                     data?: components["schemas"]["StockBoardRelation"][];
-                    meta?: Record<string, never>;
+                    meta?: components["schemas"]["RelationFreshnessMeta"];
                 };
             };
         };

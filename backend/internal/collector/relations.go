@@ -7,12 +7,28 @@ import (
 	"time"
 
 	"github.com/roiding/shadowflow/internal/graymarket"
+	"github.com/roiding/shadowflow/internal/limitup"
 	"github.com/roiding/shadowflow/internal/repository"
 )
 
-func (s *Service) CollectStockBoardRelations(ctx context.Context, tradeDate string) error {
-	if _, err := time.Parse("2006-01-02", tradeDate); err != nil {
+var errRelationObservationDateChanged = errors.New("live relation observation crossed the Shanghai date boundary")
+
+func currentTradeDate() string {
+	return nowRelation().In(limitup.Shanghai()).Format("2006-01-02")
+}
+
+func (s *Service) CollectStockBoardRelations(ctx context.Context, requestedTradeDate string) error {
+	if _, err := time.Parse("2006-01-02", requestedTradeDate); err != nil {
 		return fmt.Errorf("trade date must use YYYY-MM-DD: %w", err)
+	}
+	// The constituents endpoint is a live snapshot: it only describes the
+	// current membership. Writing it under a past date would fabricate
+	// history, and a future date has no supplier data at all, so both are
+	// rejected before any stage table is touched. The observation date always
+	// comes from the pinned clock, never from a scheduler's stale trade date.
+	tradeDate := currentTradeDate()
+	if requestedTradeDate != tradeDate {
+		return fmt.Errorf("live relation observation date is %s, requested %s; historical and future live snapshots are not supported", tradeDate, requestedTradeDate)
 	}
 	if s.relationSource == nil || s.relationStore == nil {
 		return errors.New("stock-board relation synchronization is not configured")
@@ -25,6 +41,11 @@ func (s *Service) CollectStockBoardRelations(ctx context.Context, tradeDate stri
 	}
 
 	fail := func(syncErr error) error {
+		if currentTradeDate() != tradeDate {
+			if err := s.relationStore.ClearRelationCheckpoint(context.WithoutCancel(ctx), runID, tradeDate); err != nil {
+				syncErr = errors.Join(syncErr, fmt.Errorf("discard crossed-date checkpoint: %w", err))
+			}
+		}
 		finishedAt := time.Now().UTC()
 		run.Status = repository.RunFailed
 		run.FinishedAt = &finishedAt
@@ -40,7 +61,10 @@ func (s *Service) CollectStockBoardRelations(ctx context.Context, tradeDate stri
 	if err := s.PrepareUpstreamRequests(ctx, "relations", -1, 1); err != nil {
 		return fail(err)
 	}
+	// Resolve both complete catalogs first. A concept catalog failure must
+	// not cause unnecessary constituent requests for the industry catalog.
 	seenBoards := make(map[string]graymarket.BoardType, 1024)
+	catalog := make([]graymarket.Board, 0, 1024)
 	for _, boardType := range []graymarket.BoardType{graymarket.BoardIndustry, graymarket.BoardConcept} {
 		boards, err := s.fetchBoardCatalog(ctx, boardType)
 		if err != nil {
@@ -51,20 +75,68 @@ func (s *Service) CollectStockBoardRelations(ctx context.Context, tradeDate stri
 				return fail(fmt.Errorf("board code %s appears in both %s and %s catalogs", board.Code, previous, board.Type))
 			}
 			seenBoards[board.Code] = board.Type
-			relations, err := s.fetchBoardConstituents(ctx, board)
-			if err != nil {
-				return fail(err)
-			}
-			if err := s.relationStore.StageRelations(ctx, runID, relations); err != nil {
-				return fail(fmt.Errorf("stage relations for %s %s: %w", board.Type, board.Code, err))
-			}
-			run.BoardCount++
-			run.RelationCount += len(relations)
+			catalog = append(catalog, board)
 		}
 	}
+	if currentTradeDate() != tradeDate {
+		return fail(fmt.Errorf("%w: expected %s after reading catalogs", errRelationObservationDateChanged, tradeDate))
+	}
+	completed, err := s.relationStore.PrepareRelationCheckpoint(ctx, runID, tradeDate, catalog)
+	if err != nil {
+		return fail(fmt.Errorf("prepare relation checkpoint: %w", err))
+	}
+	for _, count := range completed {
+		run.BoardCount++
+		run.RelationCount += count
+	}
+	s.logger.Info("stock-board relation checkpoint resumed", "run_id", runID, "trade_date", tradeDate,
+		"completed_boards", run.BoardCount, "total_boards", len(catalog), "relations", run.RelationCount)
+	fetchedBoards := 0
+	for _, board := range catalog {
+		if _, done := completed[string(board.Type)+":"+board.Code]; done {
+			continue
+		}
+		if currentTradeDate() != tradeDate {
+			return fail(fmt.Errorf("%w: expected %s before reading %s", errRelationObservationDateChanged, tradeDate, board.Code))
+		}
+		if fetchedBoards > 0 && s.relationReadGap > 0 && !waitForRetry(ctx, s.relationReadGap) {
+			return fail(ctx.Err())
+		}
+		fetchedBoards++
+		relations, err := s.fetchBoardConstituents(ctx, board)
+		if err != nil {
+			return fail(err)
+		}
+		observedAt := nowRelation().UTC()
+		if observedDate := currentTradeDate(); observedDate != tradeDate {
+			return fail(fmt.Errorf("%w: started for %s but completed on %s after reading %s", errRelationObservationDateChanged, tradeDate, observedDate, board.Code))
+		}
+		if err := s.relationStore.SaveRelationBoardCheckpoint(ctx, runID, tradeDate, board, relations, observedAt); err != nil {
+			return fail(fmt.Errorf("checkpoint relations for %s %s: %w", board.Type, board.Code, err))
+		}
+		run.BoardCount++
+		run.RelationCount += len(relations)
+		s.logger.Info("stock-board relation board checkpoint saved", "run_id", runID, "trade_date", tradeDate,
+			"board_type", board.Type, "board_code", board.Code, "completed_boards", run.BoardCount,
+			"total_boards", len(catalog), "relations", len(relations))
+	}
 
+	// The supplier data fetched above is a live snapshot. Once the Shanghai
+	// date changes, publishing it under the original date would fabricate
+	// history by assigning next-day membership to the previous day.
+	if observedDate := currentTradeDate(); observedDate != tradeDate {
+		return fail(fmt.Errorf("%w: started for %s but completed on %s", errRelationObservationDateChanged, tradeDate, observedDate))
+	}
+	if err := s.relationStore.StageRelationCheckpoint(ctx, runID, tradeDate); err != nil {
+		return fail(fmt.Errorf("stage complete relation checkpoint: %w", err))
+	}
 	result, err := s.relationStore.ApplyRelationScan(ctx, runID, tradeDate, startedAt)
 	if err != nil {
+		if errors.Is(err, repository.ErrRelationScanRejected) {
+			if clearErr := s.relationStore.ClearRelationCheckpoint(context.WithoutCancel(ctx), runID, tradeDate); clearErr != nil {
+				err = errors.Join(err, clearErr)
+			}
+		}
 		return fail(fmt.Errorf("apply relation scan: %w", err))
 	}
 	run.RelationCount = result.RelationCount
@@ -85,17 +157,10 @@ func (s *Service) HasStockBoardRelations(ctx context.Context, tradeDate string) 
 }
 
 func (s *Service) fetchBoardCatalog(ctx context.Context, boardType graymarket.BoardType) ([]graymarket.Board, error) {
-	var boards []graymarket.Board
-	var err error
-	for attempt := 1; attempt <= s.retries+1; attempt++ {
-		boards, err = s.relationSource.FetchBoardCatalog(ctx, boardType)
-		if err == nil || ctx.Err() != nil {
-			break
-		}
-		if attempt <= s.retries && !waitForRetry(ctx, s.retryGap*time.Duration(attempt)) {
-			break
-		}
-	}
+	// The adapter already handles its transport fallbacks. On a failed
+	// catalog/board read, stop this attempt and let the persistent scheduler
+	// retry after its cooldown instead of repeating the scan immediately.
+	boards, err := s.relationSource.FetchBoardCatalog(ctx, boardType)
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s board catalog: %w", boardType, err)
 	}
@@ -103,17 +168,7 @@ func (s *Service) fetchBoardCatalog(ctx context.Context, boardType graymarket.Bo
 }
 
 func (s *Service) fetchBoardConstituents(ctx context.Context, board graymarket.Board) ([]graymarket.StockBoardRelation, error) {
-	var relations []graymarket.StockBoardRelation
-	var err error
-	for attempt := 1; attempt <= s.retries+1; attempt++ {
-		relations, err = s.relationSource.FetchBoardConstituents(ctx, board)
-		if err == nil || ctx.Err() != nil {
-			break
-		}
-		if attempt <= s.retries && !waitForRetry(ctx, s.retryGap*time.Duration(attempt)) {
-			break
-		}
-	}
+	relations, err := s.relationSource.FetchBoardConstituents(ctx, board)
 	if err != nil {
 		return nil, fmt.Errorf("fetch constituents for %s %s: %w", board.Type, board.Code, err)
 	}

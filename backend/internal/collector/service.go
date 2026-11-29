@@ -65,6 +65,10 @@ type ArchivePartStore interface {
 const stockKlinePersistBatchStocks = 500
 const moneyPersistBatchStocks = 500
 
+// nowRelation is swappable in package tests so observation dates do not
+// depend on when the test runs.
+var nowRelation = time.Now
+
 type store interface {
 	CountBoardDailyCloseRows(context.Context, string) (map[graymarket.RankType]int, error)
 	RefreshArchiveManifestDay(context.Context, string) error
@@ -92,20 +96,29 @@ type relationStore interface {
 	ApplyRelationScan(context.Context, string, string, time.Time) (repository.RelationApplyResult, error)
 	FailRelationSync(context.Context, repository.RelationSyncRun) error
 	HasSuccessfulRelationSync(context.Context, string) (bool, error)
+	PrepareRelationCheckpoint(context.Context, string, string, []graymarket.Board) (map[string]int, error)
+	SaveRelationBoardCheckpoint(context.Context, string, string, graymarket.Board, []graymarket.StockBoardRelation, time.Time) error
+	StageRelationCheckpoint(context.Context, string, string) error
+	ClearRelationCheckpoint(context.Context, string, string) error
 }
 
 type Service struct {
-	source           Source
-	stockQuoteSource StockDailyQuoteSource
-	stockKlineSource StockKlineSource
-	boardQuoteSource BoardDailyQuoteSource
-	klineRangeSource stockKlineRangeSource
-	store            store
-	relationSource   RelationSource
-	relationStore    relationStore
-	logger           *slog.Logger
-	retries          int
-	retryGap         time.Duration
+	source                 Source
+	stockQuoteSource       StockDailyQuoteSource
+	stockKlineSource       StockKlineSource
+	boardQuoteSource       BoardDailyQuoteSource
+	klineRangeSource       stockKlineRangeSource
+	store                  store
+	relationSource         RelationSource
+	relationStore          relationStore
+	logger                 *slog.Logger
+	retries                int
+	retryGap               time.Duration
+	relationReadGap        time.Duration
+	databasePath           string
+	coldDatabasePath       string
+	storageArchiveScript   string
+	storageArchiveCalendar string
 	// allowMissingQuotes archives end-of-day funds without quote enrichment
 	// when the quote upstream is unavailable, instead of failing the whole
 	// archive part. Degraded board archives keep the full ranked board set;
@@ -126,7 +139,15 @@ func New(source Source, store store, logger *slog.Logger) *Service {
 	relationSource, _ := source.(RelationSource)
 	relationPersistence, _ := store.(relationStore)
 	return &Service{source: source, store: store, relationSource: relationSource, relationStore: relationPersistence,
-		logger: logger, retries: 2, retryGap: 400 * time.Millisecond}
+		logger: logger, retries: 2, retryGap: 400 * time.Millisecond, relationReadGap: time.Second}
+}
+
+// WithStoragePaths supplies the paths used by application-owned storage
+// maintenance commands.
+func (s *Service) WithStoragePaths(databasePath, coldDatabasePath string) *Service {
+	s.databasePath = strings.TrimSpace(databasePath)
+	s.coldDatabasePath = strings.TrimSpace(coldDatabasePath)
+	return s
 }
 
 // WithAllowMissingQuotes toggles degraded board archives: when quote
@@ -222,14 +243,10 @@ func (s *Service) CollectEndOfDay(ctx context.Context, runAt time.Time) error {
 		combined = errors.Join(combined, s.collectMoneyArchive(ctx, rankType, date, closeAt, runAt))
 	}
 	if combined == nil {
-		klineComplete, err := s.store.HasStockKlineArchive(ctx, tradeDate)
-		if err != nil {
-			return err
-		}
-		if klineComplete {
-			_, err = s.store.SealArchiveRevision(ctx, tradeDate, revisionID)
-			combined = errors.Join(combined, err)
-		}
+		// Funding and prices have independent schedules. Seal the completed
+		// funding generation now; the weekly kline job may create a later
+		// revision after prices are available.
+		_, combined = s.store.SealArchiveRevision(ctx, tradeDate, revisionID)
 	}
 	return combined
 }
@@ -239,7 +256,71 @@ func (s *Service) CollectEndOfDayPart(ctx context.Context, runAt time.Time, rank
 		return err
 	}
 	closeAt := time.Date(runAt.Year(), runAt.Month(), runAt.Day(), 15, 0, 0, 0, runAt.Location())
-	return s.collectMoneyArchive(ctx, rankType, runAt.Format("20060102"), closeAt, runAt)
+	if rankType == graymarket.RankStock {
+		exists, err := s.HasEndOfDayPart(ctx, runAt.Format("2006-01-02"), rankType)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			// The stock money curve endpoint consumes the daily-close stock
+			// universe. Recover that close first when a prior attempt stopped
+			// after finishing the industry and concept lanes.
+			if err := s.collect(ctx, graymarket.RankStock, graymarket.SnapshotDailyClose,
+				runAt.Format("20060102"), closeAt); err != nil {
+				return err
+			}
+		}
+	}
+	if err := s.collectMoneyArchive(ctx, rankType, runAt.Format("20060102"), closeAt, runAt); err != nil {
+		return err
+	}
+	complete, err := s.store.HasEndOfDayArchive(ctx, runAt.Format("2006-01-02"))
+	if err != nil {
+		return err
+	}
+	if complete {
+		_, err = s.store.SealArchiveRevision(ctx, runAt.Format("2006-01-02"), "funding-"+newRunID())
+	}
+	return err
+}
+
+// RecoverEndOfDayProgress starts only the funding parts that are still
+// missing. A completed industry or concept lane is never fetched again.
+func (s *Service) RecoverEndOfDayProgress(ctx context.Context, runAt time.Time) error {
+	if err := s.PrepareUpstream(ctx, "end-of-day"); err != nil {
+		return err
+	}
+	tradeDate := runAt.Format("2006-01-02")
+	var combined error
+	for _, rankType := range []graymarket.RankType{graymarket.RankIndustry, graymarket.RankConcept, graymarket.RankStock} {
+		exists, err := s.HasEndOfDayPart(ctx, tradeDate, rankType)
+		if err != nil {
+			combined = errors.Join(combined, fmt.Errorf("check %s funding archive: %w", rankType, err))
+			continue
+		}
+		if exists {
+			continue
+		}
+		// Use the normal part path so the stock lane first repairs its
+		// daily-close universe. Calling the money source directly here could
+		// stage thousands of curves against an empty close table, only for the
+		// final publication to discard them.
+		if err := s.CollectEndOfDayPart(ctx, runAt, rankType); err != nil {
+			combined = errors.Join(combined, fmt.Errorf("collect %s funding archive: %w", rankType, err))
+		}
+	}
+	if combined != nil {
+		return combined
+	}
+	complete, err := s.store.HasEndOfDayArchive(ctx, tradeDate)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return fmt.Errorf("end-of-day funding archive remains incomplete")
+	}
+	_, err = s.store.SealArchiveRevision(ctx, tradeDate, "funding-"+newRunID())
+	return err
 }
 
 func (s *Service) HasEndOfDayPart(ctx context.Context, tradeDate string, rankType graymarket.RankType) (bool, error) {
@@ -560,6 +641,20 @@ func (s *Service) FinalizeArchive(ctx context.Context, tradeDate string) error {
 }
 func (s *Service) HasEndOfDayArchive(ctx context.Context, tradeDate string) (bool, error) {
 	return s.store.HasEndOfDayArchive(ctx, tradeDate)
+}
+
+// SealEndOfDayFunding creates a revision only when all three funding classes
+// are complete. It performs no upstream requests.
+func (s *Service) SealEndOfDayFunding(ctx context.Context, tradeDate string) error {
+	complete, err := s.store.HasEndOfDayArchive(ctx, tradeDate)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return fmt.Errorf("end-of-day funding archive remains incomplete")
+	}
+	_, err = s.store.SealArchiveRevision(ctx, tradeDate, "funding-"+newRunID())
+	return err
 }
 func (s *Service) CleanupArchivedIntraday(ctx context.Context, beforeDate string) error {
 	return s.store.CleanupArchivedIntraday(ctx, beforeDate)

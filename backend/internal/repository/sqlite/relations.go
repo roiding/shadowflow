@@ -32,6 +32,7 @@ func (s *Store) StageRelations(ctx context.Context, runID string, relations []gr
 		return err
 	}
 	defer tx.Rollback()
+
 	statement, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO stock_board_relation_stage
 (run_id,stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
 relation_source,relation_scope,detected_at,raw_data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -65,16 +66,35 @@ func (s *Store) ApplyRelationScan(ctx context.Context, runID, tradeDate string, 
 	}
 	defer tx.Rollback()
 
+	var checkpointOwner string
+	checkpointErr := tx.QueryRowContext(ctx, `SELECT owner_run_id FROM relation_scan_checkpoint WHERE trade_date=?`, tradeDate).Scan(&checkpointOwner)
+	if checkpointErr != nil && checkpointErr != sql.ErrNoRows {
+		return result, checkpointErr
+	}
+	if checkpointErr == nil && checkpointOwner != runID {
+		return result, ErrRelationCheckpointLost
+	}
+
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_stage WHERE run_id=?`, runID).Scan(&result.RelationCount); err != nil {
 		return result, err
 	}
 	if result.RelationCount == 0 {
-		return result, fmt.Errorf("relation scan produced no records")
+		return result, fmt.Errorf("%w: relation scan produced no records", repository.ErrRelationScanRejected)
 	}
 	var boardCount int
 	if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT board_type || ':' || board_code)
 FROM stock_board_relation_stage WHERE run_id=?`, runID).Scan(&boardCount); err != nil {
 		return result, err
+	}
+	if checkpointErr == nil {
+		var complete, expected int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(complete),0),COALESCE(sum(relation_count),0)
+FROM relation_board_checkpoint WHERE trade_date=?`, tradeDate).Scan(&boardCount, &complete, &expected); err != nil {
+			return result, err
+		}
+		if complete != boardCount || expected != result.RelationCount {
+			return result, fmt.Errorf("%w: staged rows do not match the complete checkpoint", repository.ErrRelationScanRejected)
+		}
 	}
 	var baselineCount, currentCount int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_baseline`).Scan(&baselineCount); err != nil {
@@ -129,6 +149,9 @@ WHERE run_id=?`, boardCount, result.RelationCount, formatTimestamp(finishedAt), 
 			if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_stage WHERE run_id=?`, runID); err != nil {
 				return result, err
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM relation_scan_checkpoint WHERE trade_date=? AND owner_run_id=?`, tradeDate, runID); err != nil {
+				return result, err
+			}
 			if err := tx.Commit(); err != nil {
 				return result, err
 			}
@@ -170,10 +193,10 @@ FROM stock_board_relation_current`).Scan(&currentBoardCount); err != nil {
 			return result, err
 		}
 		if currentCount >= 1000 && result.RelationCount*100 < currentCount*minimumRetainedPercent {
-			return result, fmt.Errorf("relation scan shrank unexpectedly: previous %d records, current %d", currentCount, result.RelationCount)
+			return result, fmt.Errorf("%w: relation scan shrank unexpectedly: previous %d records, current %d", repository.ErrRelationScanRejected, currentCount, result.RelationCount)
 		}
 		if currentBoardCount >= 100 && boardCount*100 < currentBoardCount*minimumRetainedPercent {
-			return result, fmt.Errorf("relation board catalog shrank unexpectedly: previous %d boards, current %d", currentBoardCount, boardCount)
+			return result, fmt.Errorf("%w: relation board catalog shrank unexpectedly: previous %d boards, current %d", repository.ErrRelationScanRejected, currentBoardCount, boardCount)
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_stage stage
 LEFT JOIN stock_board_relation_current current ON current.stock_code=stage.stock_code
@@ -244,6 +267,9 @@ WHERE run_id=?`, boardCount, result.RelationCount, result.AddedCount, result.Rem
 	if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_stage WHERE run_id=?`, runID); err != nil {
 		return result, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM relation_scan_checkpoint WHERE trade_date=? AND owner_run_id=?`, tradeDate, runID); err != nil {
+		return result, err
+	}
 	if err := tx.Commit(); err != nil {
 		return result, err
 	}
@@ -277,6 +303,115 @@ func (s *Store) HasSuccessfulRelationSync(ctx context.Context, tradeDate string)
 	err := s.readDB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM relation_sync_run
 WHERE trade_date=? AND status='success')`, tradeDate).Scan(&exists)
 	return exists == 1, err
+}
+
+// The relation_sync_run index on (trade_date, started_at DESC) serves every
+// query below, so freshness lookups are direct single-row reads rather than
+// window scans that a run storm could push the truth out of.
+
+func (s *Store) LastSuccessfulRelationSync(ctx context.Context, asOf string) (*repository.RelationSyncRun, error) {
+	return s.relationRunUpTo(ctx, asOf, "status='success'")
+}
+
+func (s *Store) LastFailedRelationSyncRun(ctx context.Context, asOf string) (*repository.RelationSyncRun, error) {
+	return s.relationRunUpTo(ctx, asOf, "status IN ('failed','partial')")
+}
+
+func (s *Store) LastRelationSyncRun(ctx context.Context, asOf string) (*repository.RelationSyncRun, error) {
+	return s.relationRunUpTo(ctx, asOf, "")
+}
+
+func (s *Store) LastRelationSyncRunForDate(ctx context.Context, tradeDate string) (*repository.RelationSyncRun, error) {
+	return s.relationRunForDate(ctx, tradeDate, "")
+}
+
+func (s *Store) LastFailedRelationSyncRunForDate(ctx context.Context, tradeDate string) (*repository.RelationSyncRun, error) {
+	return s.relationRunForDate(ctx, tradeDate, "status IN ('failed','partial')")
+}
+
+func (s *Store) relationRunForDate(ctx context.Context, tradeDate, condition string) (*repository.RelationSyncRun, error) {
+	where := "trade_date=?"
+	if condition != "" {
+		where += " AND " + condition
+	}
+	rows, err := s.readDB().QueryContext(ctx, relationSyncRunSelect+`FROM relation_sync_run WHERE `+where+`
+ORDER BY started_at DESC,run_id DESC LIMIT 1`, tradeDate)
+	if err != nil {
+		return nil, err
+	}
+	runs, err := scanRelationSyncRuns(rows)
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	return &runs[0], nil
+}
+
+func (s *Store) relationRunUpTo(ctx context.Context, asOf, condition string) (*repository.RelationSyncRun, error) {
+	where := "trade_date<=?"
+	if condition != "" {
+		where += " AND " + condition
+	}
+	rows, err := s.readDB().QueryContext(ctx, relationSyncRunSelect+`FROM relation_sync_run WHERE `+where+`
+ORDER BY trade_date DESC,started_at DESC,run_id DESC LIMIT 1`, asOf)
+	if err != nil {
+		return nil, err
+	}
+	runs, err := scanRelationSyncRuns(rows)
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	return &runs[0], nil
+}
+
+func (s *Store) RecentRelationSyncRuns(ctx context.Context, asOf string, limit int) ([]repository.RelationSyncRun, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	rows, err := s.readDB().QueryContext(ctx, relationSyncRunSelect+`FROM relation_sync_run WHERE trade_date<=?
+ORDER BY trade_date DESC,started_at DESC,run_id DESC LIMIT ?`, asOf, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRelationSyncRuns(rows)
+}
+
+const relationSyncRunSelect = `SELECT run_id,trade_date,status,board_count,relation_count,
+added_count,removed_count,baseline_built,started_at,finished_at,duration_ms,error_code,error_message `
+
+func scanRelationSyncRuns(rows *sql.Rows) ([]repository.RelationSyncRun, error) {
+	defer rows.Close()
+	result := make([]repository.RelationSyncRun, 0)
+	for rows.Next() {
+		var run repository.RelationSyncRun
+		var status string
+		var startedAt string
+		var finishedAt any
+		var baselineBuilt int
+		if err := rows.Scan(&run.RunID, &run.TradeDate, &status, &run.BoardCount, &run.RelationCount,
+			&run.AddedCount, &run.RemovedCount, &baselineBuilt, &startedAt, &finishedAt,
+			&run.DurationMS, &run.ErrorCode, &run.ErrorMessage); err != nil {
+			return nil, err
+		}
+		run.Status = repository.RunStatus(status)
+		run.BaselineBuilt = baselineBuilt == 1
+		var parseErr error
+		if run.StartedAt, parseErr = time.Parse(timestampLayout, startedAt); parseErr != nil {
+			return nil, fmt.Errorf("parse relation run started_at %q: %w", startedAt, parseErr)
+		}
+		if finishedAt != nil {
+			text, ok := finishedAt.(string)
+			if !ok {
+				return nil, fmt.Errorf("relation run finished_at has unsupported type %T", finishedAt)
+			}
+			parsed, parseErr := time.Parse(timestampLayout, text)
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse relation run finished_at %q: %w", text, parseErr)
+			}
+			run.FinishedAt = &parsed
+		}
+		result = append(result, run)
+	}
+	return result, rows.Err()
 }
 
 func (s *Store) StockBoardRelations(ctx context.Context, stockCode, asOf string) ([]graymarket.StockBoardRelation, error) {

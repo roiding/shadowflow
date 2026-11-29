@@ -45,6 +45,10 @@ type JobStore interface {
 	FinishScheduledJob(ctx context.Context, job ScheduledJob) error
 	DueScheduledJobs(ctx context.Context, now time.Time, limit int) ([]ScheduledJob, error)
 	ExpireLeasedJobs(ctx context.Context, now time.Time) error
+	// SumJobAttempts reports the attempts already consumed by every job of
+	// one kind for a trade date, across all job keys including legacy
+	// invitations. It backs shared daily attempt budgets.
+	SumJobAttempts(context.Context, string, string) (int, error)
 }
 
 type noopJobStore struct{}
@@ -65,4 +69,5 @@ func (noopJobStore) FinishScheduledJob(context.Context, ScheduledJob) error { re
 func (noopJobStore) DueScheduledJobs(context.Context, time.Time, int) ([]ScheduledJob, error) {
 	return nil, nil
 }
-func (noopJobStore) ExpireLeasedJobs(context.Context, time.Time) error { return nil }
+func (noopJobStore) ExpireLeasedJobs(context.Context, time.Time) error           { return nil }
+func (noopJobStore) SumJobAttempts(context.Context, string, string) (int, error) { return 0, nil }

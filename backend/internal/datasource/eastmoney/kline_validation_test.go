@@ -3,12 +3,11 @@ package eastmoney
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,7 +30,7 @@ func TestHistoricalKlinesValidateNumbersAndDailyOHLC(t *testing.T) {
 		{name: "nonfinite close", field: 2, value: "NaN"},
 		{name: "nonfinite ratio", field: 10, value: "Inf"},
 		{name: "invalid low", field: 4, value: "12"},
-		{name: "wrong daily prices", wrongDaily: true},
+		{name: "daily disagreement retains raw candles", wrongDaily: true, valid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			loc := time.FixedZone("Asia/Shanghai", 8*3600)
@@ -67,27 +66,78 @@ func TestHistoricalKlinesValidateNumbersAndDailyOHLC(t *testing.T) {
 			if points[0].SnapshotAt.Format("15:04") != "09:35" || points[47].SnapshotAt.Format("15:04") != "15:00" || points[0].Turnover != 1000 {
 				t.Fatalf("unexpected ordered points: %v", points[0])
 			}
+			if tc.wrongDaily && (points[47].ClosePrice != 10 || points[0].ValidationStatus != graymarket.KlineDailyMismatch) {
+				t.Fatal("daily disagreement changed or falsely verified native candles")
+			}
 		})
 	}
 }
 
-func TestTrendRejectsInvalidCumulativeQuantity(t *testing.T) {
-	rows := uniformTrendRows("2026-08-14")
-	fields := strings.Split(rows[10], ",")
-	fields[11] = "invalid"
-	rows[10] = strings.Join(fields, ",")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"rc": 0, "data": map[string]any{"trends": rows}})
-	}))
-	defer server.Close()
-	stock := graymarket.RankRecord{Code: "000001", OpenPrice: 10, ClosePrice: 10, HighPrice: 10, LowPrice: 10, PreviousClose: 10}
-	_, err := NewClient("unused", server.Client(), 100).fetchStockKlineFromTrendURL(context.Background(), server.URL, "2026-08-14", stock)
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprint(11)) {
-		t.Fatalf("invalid cumulative quantity accepted: %v", err)
+func TestRangeKlinesValidateRawBarsWithoutClaimingDailyAgreement(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutate    func([]string) []string
+		wantError bool
+		wantDays  int
+	}{
+		{name: "valid unordered bars", wantDays: 1},
+		{name: "invalid OHLC", wantError: true, mutate: func(rows []string) []string {
+			fields := strings.Split(rows[15], ",")
+			fields[4] = "12"
+			rows[15] = strings.Join(fields, ",")
+			return rows
+		}},
+		{name: "invalid ratio", wantError: true, mutate: func(rows []string) []string {
+			fields := strings.Split(rows[15], ",")
+			fields[10] = "-1"
+			rows[15] = strings.Join(fields, ",")
+			return rows
+		}},
+		{name: "date outside requested interval", wantError: true, mutate: func(rows []string) []string {
+			rows[15] = strings.Replace(rows[15], "2026-09-04", "2026-09-03", 1)
+			return rows
+		}},
+		{name: "incomplete date not published", mutate: func(rows []string) []string { return rows[:47] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loc := time.FixedZone("Asia/Shanghai", 8*3600)
+			date := time.Date(2026, 9, 4, 0, 0, 0, 0, loc)
+			rows := make([]string, 0, 48)
+			for i := range 48 {
+				at := researchTimeForIndex("2026-09-04", i, loc)
+				rows = append(rows, at.Format("2006-01-02 15:04")+",10,10,11,9,100,1000,20,0,0,1")
+			}
+			if tc.mutate != nil {
+				rows = tc.mutate(rows)
+			}
+			slices.Reverse(rows)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"rc": 0, "data": map[string]any{"klines": rows}})
+			}))
+			defer server.Close()
+			stock := graymarket.RankRecord{Code: "000001", Market: 0, SnapshotAt: date}
+			published := 0
+			err := NewClient("unused", server.Client(), 100).WithStockKlineBaseURL(server.URL).
+				FetchStockKlines5mRange(context.Background(), date, date, stock, 48, func(tradeDate string, points []graymarket.StockKlinePoint) {
+					published++
+					if tradeDate != "2026-09-04" || len(points) != 48 ||
+						points[0].SnapshotAt.Format("15:04") != "09:35" || points[47].SnapshotAt.Format("15:04") != "15:00" {
+						t.Fatalf("incorrect publication: %s, %v", tradeDate, points)
+					}
+					for _, point := range points {
+						if point.ValidationStatus != graymarket.KlineDailyUnchecked {
+							t.Fatal("range backfill falsely claimed daily validation")
+						}
+					}
+				})
+			if (err != nil) != tc.wantError || published != tc.wantDays {
+				t.Fatalf("published=%d error=%v; want days=%d error=%v", published, err, tc.wantDays, tc.wantError)
+			}
+		})
 	}
 }
 
-func TestHistoricalKlineUsesDailyOpeningAuctionOpen(t *testing.T) {
+func TestHistoricalKlinePreservesNativeOpeningAuctionOpen(t *testing.T) {
 	loc := time.FixedZone("Asia/Shanghai", 8*3600)
 	date := "2026-11-09"
 	rows := make([]string, 0, 48)
@@ -106,15 +156,12 @@ func TestHistoricalKlineUsesDailyOpeningAuctionOpen(t *testing.T) {
 	defer server.Close()
 	stock := graymarket.RankRecord{Code: "301557", Market: 0, OpenPrice: 75.80, HighPrice: 76.84, LowPrice: 75.16, ClosePrice: 75.16, PreviousClose: 75.35, SnapshotAt: time.Date(2026, 11, 9, 15, 0, 0, 0, loc)}
 	points, err := NewClient("unused", server.Client(), 100).WithStockKlineBaseURL(server.URL).fetchStockKlineFromHistory(context.Background(), date, stock)
-	if err != nil || len(points) != 48 {
-		t.Fatalf("opening-auction curve rejected: %d %v", len(points), err)
-	}
-	if !samePrice(points[0].OpenPrice, stock.OpenPrice) {
-		t.Fatalf("daily opening auction open was not applied: %v", points[0].OpenPrice)
+	if err != nil || len(points) != 48 || points[0].OpenPrice != 75.35 || points[0].ValidationStatus != graymarket.KlineDailyMismatch {
+		t.Fatalf("native opening candle was changed or falsely verified: %d %v", len(points), err)
 	}
 }
 
-func TestHistoricalKlineRebuildsZeroAuctionFirstBarFromOneMinute(t *testing.T) {
+func TestHistoricalKlineNeverRebuildsFirstBarFromOneMinute(t *testing.T) {
 	loc := time.FixedZone("Asia/Shanghai", 8*3600)
 	date := "2026-11-09"
 	fiveMinuteRows := make([]string, 0, 48)
@@ -132,19 +179,15 @@ func TestHistoricalKlineRebuildsZeroAuctionFirstBarFromOneMinute(t *testing.T) {
 		fields := []string{at.Format("2006-01-02 15:04"), open, closePrice, high, low, volume, turnover, "2", "1", "0.5", "1"}
 		fiveMinuteRows = append(fiveMinuteRows, strings.Join(fields, ","))
 	}
-	oneMinuteRows := []string{
-		"2026-11-09 09:31,75.80,76.01,76.16,75.80,47,355418.00,0.48,0.88,0.66,0.02",
-		"2026-11-09 09:32,76.16,76.45,76.45,76.15,19,150000.00,0.38,0.29,0.22,0.01",
-		"2026-11-09 09:33,76.61,76.45,76.84,76.45,155,2000000.00,0.30,-0.16,-0.12,0.05",
-		"2026-11-09 09:34,76.17,76.17,76.17,76.17,5,30000.00,0.00,-0.28,-0.21,0.00",
-		"2026-11-09 09:35,76.22,76.23,76.23,76.22,196,682406.00,0.08,0.06,0.05,0.06",
-	}
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rows := fiveMinuteRows
-		if r.URL.Query().Get("klt") == "1" {
-			rows = oneMinuteRows
+		requests.Add(1)
+		if r.URL.Query().Get("klt") != "5" {
+			t.Error("native archive requested a non-five-minute source")
+			http.Error(w, "unexpected period", http.StatusBadRequest)
+			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"rc": 0, "data": map[string]any{"klines": rows}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"rc": 0, "data": map[string]any{"klines": fiveMinuteRows}})
 	}))
 	defer server.Close()
 	stock := graymarket.RankRecord{Code: "301557", Market: 0, OpenPrice: 75.80, HighPrice: 76.84, LowPrice: 75.16, ClosePrice: 75.16, PreviousClose: 75.35, SnapshotAt: time.Date(2026, 11, 9, 15, 0, 0, 0, loc)}
@@ -153,42 +196,13 @@ func TestHistoricalKlineRebuildsZeroAuctionFirstBarFromOneMinute(t *testing.T) {
 		t.Fatalf("zero-auction curve rejected: %d %v", len(points), err)
 	}
 	first := points[0]
-	if !samePrice(first.OpenPrice, 75.80) || !samePrice(first.LowPrice, 75.80) || !samePrice(first.HighPrice, 76.84) || !samePrice(first.ClosePrice, 76.23) {
-		t.Fatalf("first bar was not rebuilt from one-minute rows: %+v", first)
+	if !samePrice(first.OpenPrice, 75.35) || !samePrice(first.LowPrice, 75.35) || !samePrice(first.HighPrice, 76.84) || !samePrice(first.ClosePrice, 76.23) {
+		t.Fatalf("raw native first bar was modified: %+v", first)
 	}
 	if first.Volume != 422 || first.Turnover != 3217824 {
 		t.Fatalf("first bar volume or turnover was not rebuilt: %+v", first)
 	}
-	if math.Abs(first.Amplitude-(76.84-75.80)/75.35) > 1e-9 {
-		t.Fatalf("first bar amplitude was not recomputed: %v", first.Amplitude)
-	}
-}
-
-func TestZeroAuctionFirstBarAcceptsOneLotVolumeDrift(t *testing.T) {
-	loc := time.FixedZone("Asia/Shanghai", 8*3600)
-	date := "2026-11-10"
-	oneMinuteRows := []string{
-		"2026-11-10 09:31,48.22,48.98,49.09,47.99,135,659974.00,2.31,2.83,1.35,0.02",
-		"2026-11-10 09:32,48.97,48.92,49.25,48.90,354,1737464.00,0.71,-0.12,-0.06,0.04",
-		"2026-11-10 09:33,49.19,49.02,49.32,48.94,147,725250.00,0.78,0.20,0.10,0.02",
-		"2026-11-10 09:34,49.02,49.07,49.07,49.00,56,276350.00,0.14,0.10,0.05,0.01",
-		"2026-11-10 09:35,49.14,48.81,49.14,48.80,40,194313.00,0.69,-0.53,-0.26,0.00",
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"rc": 0, "data": map[string]any{"klines": oneMinuteRows}})
-	}))
-	defer server.Close()
-	stock := graymarket.RankRecord{Code: "688768", Market: 1, OpenPrice: 48.22, HighPrice: 51.00, LowPrice: 47.99, ClosePrice: 50.59, PreviousClose: 47.63, SnapshotAt: time.Date(2026, 11, 10, 15, 0, 0, 0, loc)}
-	bar := graymarket.StockKlinePoint{
-		SnapshotAt: time.Date(2026, 11, 10, 9, 35, 0, 0, loc),
-		OpenPrice:  47.63, HighPrice: 49.32, LowPrice: 47.63, ClosePrice: 48.81,
-		Volume: 733, Turnover: 3593351,
-	}
-	client := NewClient("unused", server.Client(), 100).WithStockKlineBaseURL(server.URL)
-	if err := client.correctZeroAuctionFirstBar(context.Background(), date, stock, &bar); err != nil {
-		t.Fatalf("one-lot volume drift rejected: %v", err)
-	}
-	if !samePrice(bar.OpenPrice, 48.22) || !samePrice(bar.LowPrice, 47.99) || bar.Volume != 732 {
-		t.Fatalf("first bar was not rebuilt despite one-lot drift: %+v", bar)
+	if requests.Load() != 1 || len(first.Corrections) != 0 || first.ValidationStatus != graymarket.KlineDailyMismatch || first.Amplitude != 0.02 {
+		t.Fatalf("native candle was synthesized or falsely verified: requests=%d %+v", requests.Load(), first)
 	}
 }

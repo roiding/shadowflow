@@ -12,6 +12,9 @@ test('generated API schema tracks the OpenAPI contract', () => {
     '/api/v1/research/export',
     '/api/v1/focus/scan',
     '/api/v1/limit-up/today-network',
+    '/api/v1/limit-up/stocks/{code}/dark-money',
+    '/api/v1/relations/status',
+    '/api/v1/relations/changes',
   ]) {
     assert.ok(openapi.includes(`  ${path}:`), `OpenAPI is missing ${path}`)
     assert.ok(schema.includes(`"${path}"`), `generated schema is missing ${path}`)

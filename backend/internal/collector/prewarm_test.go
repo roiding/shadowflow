@@ -59,7 +59,7 @@ func TestRelationsWaitForPrewarmAndNeverPublishOnPrewarmFailure(testingT *testin
 			service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			service.retries = 0
 			finished := make(chan error, 1)
-			go func() { finished <- service.CollectStockBoardRelations(context.Background(), "2026-11-05") }()
+			go func() { finished <- service.CollectStockBoardRelations(context.Background(), currentTradeDate()) }()
 			select {
 			case <-source.started:
 			case <-time.After(time.Second):
@@ -77,7 +77,7 @@ func TestRelationsWaitForPrewarmAndNeverPublishOnPrewarmFailure(testingT *testin
 			} else if source.calls.Load() != 1 {
 				test.Fatal("successful prewarm did not release catalog request")
 			}
-			if success, err := store.HasSuccessfulRelationSync(context.Background(), "2026-11-05"); err != nil || success {
+			if success, err := store.HasSuccessfulRelationSync(context.Background(), currentTradeDate()); err != nil || success {
 				test.Fatal("failed synchronization published a successful relation snapshot")
 			}
 		})
@@ -193,7 +193,7 @@ func TestRelationsPreparationPassesSequentialConcurrency(testingT *testing.T) {
 	defer store.Close()
 	source := &requestRelationSource{}
 	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_ = service.CollectStockBoardRelations(context.Background(), "2026-11-05")
+	_ = service.CollectStockBoardRelations(context.Background(), currentTradeDate())
 	if source.purpose != "relations" || source.requests != -1 || source.concurrency != 1 {
 		testingT.Fatalf("unexpected relation prewarm: purpose=%s requests=%d concurrency=%d",
 			source.purpose, source.requests, source.concurrency)

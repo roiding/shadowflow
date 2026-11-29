@@ -63,6 +63,7 @@ func main() {
 		logger.Error("load calendar", "error", err)
 		os.Exit(1)
 	}
+	store.WithAnalyticsCalendar(calendar)
 	// A missing or expired calendar silently degrades IsTradingDay to plain
 	// weekday logic, which makes the scheduler collect on exchange holidays.
 	if coverage := calendar.Coverage(time.Now()); coverage.Expired {
@@ -92,6 +93,8 @@ func main() {
 	thsClient := ths.NewClient(ths.DefaultBaseURL, &http.Client{Timeout: 20 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }})
 	collectorService := collector.New(client, store, logger).WithAllowMissingQuotes(cfg.AllowMissingQuotes).
+		WithStoragePaths(cfg.DatabasePath, cfg.ColdDatabasePath).
+		WithStorageArchive(cfg.StorageArchiveScript, cfg.CalendarPath).
 		WithStockQuoteSource(marketProviders.DailyCloseQuotes).
 		WithBoardQuoteSource(marketProviders.BoardQuotes).
 		WithStockKlineSource(marketProviders.Klines).
@@ -140,6 +143,7 @@ func main() {
 		ProxyPrewarmEnabled:     proxyPool != nil,
 		LimitUpArchiveEnabled:   cfg.LimitUpArchiveEnabled,
 		THSAccountDataEnabled:   thsAccountDataEnabled,
+		BarkURL:                 cfg.BarkURL,
 	})
 	if err != nil {
 		logger.Error("create scheduler", "error", err)

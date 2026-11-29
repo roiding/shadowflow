@@ -5,18 +5,30 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/roiding/shadowflow/internal/graymarket"
+	"github.com/roiding/shadowflow/internal/repository"
 	"github.com/roiding/shadowflow/internal/repository/sqlite"
 )
 
 type fakeRelationSource struct {
-	boards       map[graymarket.BoardType][]graymarket.Board
-	constituents map[string][]graymarket.StockBoardRelation
-	catalogErr   error
-	errBoardType graymarket.BoardType
+	boards          map[graymarket.BoardType][]graymarket.Board
+	constituents    map[string][]graymarket.StockBoardRelation
+	catalogErr      error
+	errBoardType    graymarket.BoardType
+	onConstituents  func()
+	constituentErr  map[string]error
+	requestedBoards []string
+}
+
+func pinRelationNow(testingT *testing.T, at time.Time) {
+	testingT.Helper()
+	previous := nowRelation
+	nowRelation = func() time.Time { return at }
+	testingT.Cleanup(func() { nowRelation = previous })
 }
 
 func (f *fakeRelationSource) FetchAll(context.Context, graymarket.RankType, string, time.Time) (graymarket.RankSnapshot, error) {
@@ -31,6 +43,13 @@ func (f *fakeRelationSource) FetchBoardCatalog(_ context.Context, boardType gray
 }
 
 func (f *fakeRelationSource) FetchBoardConstituents(_ context.Context, board graymarket.Board) ([]graymarket.StockBoardRelation, error) {
+	f.requestedBoards = append(f.requestedBoards, board.Code)
+	if f.onConstituents != nil {
+		f.onConstituents()
+	}
+	if err := f.constituentErr[board.Code]; err != nil {
+		return nil, err
+	}
 	return f.constituents[board.Code], nil
 }
 
@@ -52,22 +71,28 @@ func TestCollectStockBoardRelationsBuildsBaselineAndChanges(t *testing.T) {
 	}
 	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	service.retries = 0
+	shanghai := time.FixedZone("Asia/Shanghai", 8*60*60)
+	baselineAt := time.Date(2026, 8, 13, 8, 0, 0, 0, shanghai)
+	pinRelationNow(t, baselineAt)
+	baselineDate := currentTradeDate()
 	ctx := context.Background()
-	if err := service.CollectStockBoardRelations(ctx, "2026-08-13"); err != nil {
+	if err := service.CollectStockBoardRelations(ctx, baselineDate); err != nil {
 		t.Fatal(err)
 	}
-	if exists, err := service.HasStockBoardRelations(ctx, "2026-08-13"); err != nil || !exists {
+	if exists, err := service.HasStockBoardRelations(ctx, baselineDate); err != nil || !exists {
 		t.Fatal("successful relation sync was not recorded")
 	}
-	relations, err := store.StockBoardRelations(ctx, "000001", "2026-08-13")
+	relations, err := store.StockBoardRelations(ctx, "000001", baselineDate)
 	if err != nil || len(relations) != 2 {
 		t.Fatalf("baseline was not queryable: records=%+v err=%v", relations, err)
 	}
 	source.constituents["BK101"] = nil
-	if err := service.CollectStockBoardRelations(ctx, "2026-08-14"); err != nil {
+	changeDate := baselineAt.AddDate(0, 0, 1).Format("2006-01-02")
+	pinRelationNow(t, baselineAt.AddDate(0, 0, 1))
+	if err := service.CollectStockBoardRelations(ctx, changeDate); err != nil {
 		t.Fatal(err)
 	}
-	changes, err := store.RelationChanges(ctx, "2026-08-14", graymarket.BoardConcept)
+	changes, err := store.RelationChanges(ctx, changeDate, graymarket.BoardConcept)
 	if err != nil || len(changes) != 1 || changes[0].ChangeType != graymarket.RelationRemoved {
 		t.Fatalf("removal was not recorded: changes=%+v err=%v", changes, err)
 	}
@@ -82,7 +107,8 @@ func TestCollectStockBoardRelationsDoesNotApplyPartialScan(t *testing.T) {
 	source := &fakeRelationSource{catalogErr: errors.New("upstream unavailable")}
 	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	service.retries = 0
-	err = service.CollectStockBoardRelations(context.Background(), "2026-08-14")
+	pinRelationNow(t, time.Date(2026, 8, 14, 8, 0, 0, 0, time.FixedZone("Asia/Shanghai", 8*60*60)))
+	err = service.CollectStockBoardRelations(context.Background(), currentTradeDate())
 	if err == nil {
 		t.Fatal("expected relation sync failure")
 	}
@@ -110,31 +136,113 @@ func TestConceptCatalogFailurePreservesRelationsAfterIndustryWasStaged(t *testin
 	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	service.retries = 0
 	ctx := context.Background()
-	if err := service.CollectStockBoardRelations(ctx, "2026-09-04"); err != nil {
+	shanghai := time.FixedZone("Asia/Shanghai", 8*60*60)
+	pinRelationNow(t, time.Date(2026, 9, 7, 8, 0, 0, 0, shanghai))
+	tradeDate := currentTradeDate()
+	nextDate := time.Date(2026, 9, 8, 8, 0, 0, 0, shanghai).Format("2006-01-02")
+	if err := service.CollectStockBoardRelations(ctx, tradeDate); err != nil {
 		t.Fatal(err)
 	}
 	source.constituents["BK001"] = []graymarket.StockBoardRelation{collectorTestRelation("000002", "BK001", graymarket.BoardIndustry)}
 	source.catalogErr = errors.New("duplicate concept board code BK0614")
 	source.errBoardType = graymarket.BoardConcept
-	if err := service.CollectStockBoardRelations(ctx, "2026-09-07"); !errors.Is(err, source.catalogErr) {
+	pinRelationNow(t, time.Date(2026, 9, 8, 8, 0, 0, 0, shanghai))
+	if err := service.CollectStockBoardRelations(ctx, nextDate); !errors.Is(err, source.catalogErr) {
 		t.Fatalf("expected concept catalog failure, got %v", err)
 	}
-	if exists, err := service.HasStockBoardRelations(ctx, "2026-09-07"); err != nil || exists {
+	if exists, err := service.HasStockBoardRelations(ctx, nextDate); err != nil || exists {
 		t.Fatalf("failed scan was marked successful: exists=%v err=%v", exists, err)
 	}
-	relations, err := store.StockBoardRelations(ctx, "000001", "2026-09-07")
+	relations, err := store.StockBoardRelations(ctx, "000001", nextDate)
 	if err != nil || len(relations) != 2 {
 		t.Fatalf("previous complete relationships were changed: relations=%+v err=%v", relations, err)
 	}
-	relations, err = store.StockBoardRelations(ctx, "000002", "2026-09-07")
+	relations, err = store.StockBoardRelations(ctx, "000002", nextDate)
 	if err != nil || len(relations) != 0 {
 		t.Fatalf("staged industry relationships became visible: relations=%+v err=%v", relations, err)
 	}
 	for _, boardType := range []graymarket.BoardType{graymarket.BoardIndustry, graymarket.BoardConcept} {
-		changes, err := store.RelationChanges(ctx, "2026-09-07", boardType)
+		changes, err := store.RelationChanges(ctx, nextDate, boardType)
 		if err != nil || len(changes) != 0 {
 			t.Fatalf("failed scan emitted %s relationship changes: changes=%+v err=%v", boardType, changes, err)
 		}
+	}
+}
+
+func TestCollectStockBoardRelationsRejectsPastAndFutureDates(t *testing.T) {
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	source := &fakeRelationSource{
+		boards: map[graymarket.BoardType][]graymarket.Board{
+			graymarket.BoardIndustry: {{Code: "BK001", Type: graymarket.BoardIndustry}},
+		},
+		constituents: map[string][]graymarket.StockBoardRelation{
+			"BK001": {collectorTestRelation("000001", "BK001", graymarket.BoardIndustry)},
+		},
+	}
+	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	service.retries = 0
+	ctx := context.Background()
+	pinRelationNow(t, time.Date(2026, 11, 14, 8, 0, 0, 0, time.FixedZone("Asia/Shanghai", 8*60*60)))
+	today := currentTradeDate()
+	pastDate := "2000-01-01"
+	if pastDate == today {
+		t.Fatal("test fixture collides with the current trade date")
+	}
+	if err := service.CollectStockBoardRelations(ctx, pastDate); err == nil {
+		t.Fatal("historical backfill was accepted")
+	}
+	if err := service.CollectStockBoardRelations(ctx, "9999-12-31"); err == nil {
+		t.Fatal("future trade date was accepted")
+	}
+	if exists, err := service.HasStockBoardRelations(ctx, today); err != nil || exists {
+		t.Fatalf("rejected sync wrote a run record: exists=%v err=%v", exists, err)
+	}
+	if err := service.CollectStockBoardRelations(ctx, today); err != nil {
+		t.Fatalf("current trade date was rejected: err=%v", err)
+	}
+}
+
+func TestCollectStockBoardRelationsRejectsPublishAcrossShanghaiMidnight(t *testing.T) {
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	shanghai := time.FixedZone("Asia/Shanghai", 8*60*60)
+	started := time.Date(2026, 11, 14, 23, 59, 59, 0, shanghai)
+	pinRelationNow(t, started)
+	source := &fakeRelationSource{
+		boards: map[graymarket.BoardType][]graymarket.Board{
+			graymarket.BoardIndustry: {{Code: "BK001", Type: graymarket.BoardIndustry}},
+		},
+		constituents: map[string][]graymarket.StockBoardRelation{
+			"BK001": {collectorTestRelation("000001", "BK001", graymarket.BoardIndustry)},
+		},
+	}
+	source.onConstituents = func() {
+		nowRelation = func() time.Time { return started.Add(2 * time.Second) }
+	}
+	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	service.retries = 0
+
+	err = service.CollectStockBoardRelations(context.Background(), "2026-11-14")
+	if !errors.Is(err, errRelationObservationDateChanged) {
+		t.Fatalf("cross-midnight relation scan was not rejected: %v", err)
+	}
+	if success, queryErr := store.HasSuccessfulRelationSync(context.Background(), "2026-11-14"); queryErr != nil || success {
+		t.Fatalf("cross-midnight scan published a snapshot: success=%v err=%v", success, queryErr)
+	}
+	if relations, queryErr := store.StockBoardRelations(context.Background(), "000001", "2026-11-14"); queryErr != nil || len(relations) != 0 {
+		t.Fatalf("cross-midnight membership became visible: relations=%+v err=%v", relations, queryErr)
+	}
+	lastRun, queryErr := store.LastRelationSyncRunForDate(context.Background(), "2026-11-14")
+	if queryErr != nil || lastRun == nil || lastRun.Status != repository.RunFailed ||
+		lastRun.ErrorMessage == "" || !strings.Contains(lastRun.ErrorMessage, "completed on 2026-11-15") {
+		t.Fatalf("cross-midnight failure was not recorded: run=%+v err=%v", lastRun, queryErr)
 	}
 }
 

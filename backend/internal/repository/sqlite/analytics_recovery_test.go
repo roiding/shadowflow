@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/roiding/shadowflow/internal/graymarket"
 	"github.com/roiding/shadowflow/internal/repository"
@@ -64,6 +65,132 @@ func TestSealRetriesAfterKlinesCommittedAndAnalyticsFailed(t *testing.T) {
 	}
 }
 
+func TestSealRejectsRevisionIDReuseWithDifferentContent(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	setTestCalendar(t, store)
+	ctx := context.Background()
+	date := "2026-09-04"
+	snapshot := completeArchiveFixture(t, store, date, 1, false)
+	if _, err := store.SealArchiveRevision(ctx, date, "revision-one"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Records[0].ClosePrice = 42
+	if err := store.SaveStockArchive(ctx, "dirty", snapshot, testMoneyPoints(snapshot)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveStockKlines(ctx, "dirty", testStockKlines(date, snapshot.SnapshotAt.Location(), snapshot.Records[0])); err != nil {
+		t.Fatal(err)
+	}
+	// Same id as the current revision: the content change mints a derived
+	// successor instead of rewriting the old revision in place.
+	derived, err := store.SealArchiveRevision(ctx, date, "revision-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if derived.RevisionID != "revision-one-r002" || derived.RevisionNo != 2 {
+		t.Fatalf("derived successor revision is wrong: %+v", derived)
+	}
+	// Reusing the superseded revision id with yet another content version is
+	// a conflict; only the current revision's own id derives a successor.
+	snapshot.Records[0].ClosePrice = 43
+	if err := store.SaveStockArchive(ctx, "dirty-2", snapshot, testMoneyPoints(snapshot)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveStockKlines(ctx, "dirty-2", testStockKlines(date, snapshot.SnapshotAt.Location(), snapshot.Records[0])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SealArchiveRevision(ctx, date, "revision-one"); err == nil {
+		t.Fatal("reusing an existing revision id with different content must fail")
+	}
+}
+
+func TestSealRebuildsStaleAnalyticsWithoutNewRevision(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	date := "2026-09-04"
+	completeArchiveFixture(t, store, date, 1, true)
+	first, err := store.SealArchiveRevision(ctx, date, "revision-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE daily_feature_set SET feature_version='daily-features-v1'
+WHERE revision_id=?`, first.RevisionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE daily_archive_manifest SET updated_at=?
+WHERE trade_date=?`, formatTimestamp(time.Now().Add(time.Second)), date); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := store.SealArchiveRevision(ctx, date, "revision-two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.RevisionID != first.RevisionID || retried.RevisionNo != first.RevisionNo {
+		t.Fatalf("stale analytics minted a duplicate revision: first=%+v retried=%+v", first, retried)
+	}
+	var version string
+	if err := store.db.QueryRow(`SELECT feature_version FROM daily_feature_set WHERE revision_id=?`,
+		first.RevisionID).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != dailyFeatureVersion {
+		t.Fatalf("stale feature set was not rebuilt: version=%s", version)
+	}
+	revisions, err := store.ArchiveRevisions(ctx, date)
+	if err != nil || len(revisions) != 1 {
+		t.Fatalf("analytics retry corrupted revision history: %+v %v", revisions, err)
+	}
+}
+
+func TestDirtyRawTargetIsNotServedAsSealedRevision(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	snapshot := completeArchiveFixture(t, store, "2026-09-03", 1, true)
+	completeArchiveFixture(t, store, "2026-09-04", 1, true)
+	labels, err := store.FutureReturnLabelsByStatus(ctx, snapshot.TradeDate, "", "", 1, "")
+	if err != nil || len(labels) == 0 {
+		t.Fatalf("initial target label missing: %v %v", labels, err)
+	}
+	// Rewrite the single raw target table without sealing a successor. The
+	// stale current pointer must not make this dirty generation readable.
+	target := completeArchiveFixture(t, store, "2026-09-04", 1, false)
+	target.Records[0].ClosePrice = 42
+	if err := store.SaveStockArchive(ctx, "dirty-target", target,
+		testMoneyPoints(target)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveStockKlines(ctx, "dirty-target",
+		testStockKlines(target.TradeDate, target.SnapshotAt.Location(), target.Records[0])); err != nil {
+		t.Fatal(err)
+	}
+	labels, err = store.FutureReturnLabelsByStatus(ctx, "2026-09-03", "", "", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(labels) == 1 {
+		label := labels[0]
+		if label.TargetRevisionID != "" ||
+			label.LabelStatus != analyticsUnsealedTargetStatus ||
+			label.TargetDate != "2026-09-04" {
+			t.Fatalf("dirty target did not fall back to an explicit unsealed row: %+v", label)
+		}
+	} else if len(labels) != 0 {
+		t.Fatalf("dirty target returned sealed stale rows: %+v", labels)
+	}
+}
+
 func TestMiddleDateBackfillReplacesLabelTargetsAndFutureWindows(t *testing.T) {
 	store, err := Open(":memory:")
 	if err != nil {
@@ -97,7 +224,7 @@ func TestMiddleDateBackfillReplacesLabelTargetsAndFutureWindows(t *testing.T) {
 	}
 }
 
-func TestHistoricalCorrectionRefreshesFutureFeaturesWithSameRevisionID(t *testing.T) {
+func TestHistoricalCorrectionCreatesNewRevisionAndRefreshesFutureFeatures(t *testing.T) {
 	store, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +244,13 @@ func TestHistoricalCorrectionRefreshesFutureFeaturesWithSameRevisionID(t *testin
 	}
 	if _, err := store.SealArchiveRevision(ctx, snapshot.TradeDate, "fixture-"+snapshot.TradeDate); err != nil {
 		t.Fatal(err)
+	}
+	corrected, err := store.SealArchiveRevision(ctx, snapshot.TradeDate, "fixture-"+snapshot.TradeDate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if corrected.RevisionNo != 2 {
+		t.Fatalf("corrected archive did not create a new revision: %+v", corrected)
 	}
 	features, _, err := store.DailyFeatures(ctx, "2026-09-04", "", graymarket.RankStock)
 	if err != nil || len(features) != 1 || features[0].ConsecutiveInflowDays != 1 {

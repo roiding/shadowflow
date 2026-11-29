@@ -26,6 +26,14 @@ export type LimitUpAnalysis = components['schemas']['LimitUpAnalysis']
 export type LimitUpTodayMember = components['schemas']['LimitUpTodayMember']
 export type LimitUpTodayCore = components['schemas']['LimitUpTodayCore']
 export type LimitUpTodayNetwork = components['schemas']['LimitUpTodayNetwork']
+export type LimitUpTodayMeta = components['schemas']['LimitUpTodayMeta']
+
+export type LimitUpTodayThemeEvidence = components['schemas']['LimitUpTodayThemeEvidence']
+
+export type LimitUpTodayDarkMoney = components['schemas']['LimitUpTodayDarkMoney']
+export type LimitUpTodayDarkMoneyMeta = components['schemas']['LimitUpTodayDarkMoneyMeta']
+
+export type LimitUpThemeCoverage = components['schemas']['LimitUpThemeCoverage']
 export type LimitUpThemeTag = components['schemas']['LimitUpThemeTag']
 export type LimitUpThemeCluster = components['schemas']['LimitUpThemeCluster']
 export type LimitUpThemeLink = components['schemas']['LimitUpThemeLink']

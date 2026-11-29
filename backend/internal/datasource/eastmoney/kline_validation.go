@@ -31,27 +31,34 @@ func klineAmount(value float64, whole bool) (int64, error) {
 	return int64(value), nil
 }
 
+func validateKlinePoint(point graymarket.StockKlinePoint) error {
+	const tolerance = 0.0001
+	for _, value := range []float64{point.OpenPrice, point.ClosePrice, point.HighPrice, point.LowPrice} {
+		if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) || value >= float64(math.MaxInt64)/1e4 {
+			return fmt.Errorf("invalid kline price at %s", point.SnapshotAt)
+		}
+	}
+	if point.HighPrice+tolerance < max(point.OpenPrice, point.ClosePrice) || point.LowPrice-tolerance > min(point.OpenPrice, point.ClosePrice) || point.HighPrice < point.LowPrice {
+		return fmt.Errorf("inconsistent kline OHLC at %s", point.SnapshotAt)
+	}
+	for _, value := range []float64{point.Amplitude, point.ChangePct, point.TurnoverRate} {
+		if math.IsNaN(value) || math.IsInf(value, 0) || math.Abs(value) >= float64(math.MaxInt64)/1e6 {
+			return fmt.Errorf("invalid kline ratio at %s", point.SnapshotAt)
+		}
+	}
+	if math.IsNaN(point.ChangeValue) || math.IsInf(point.ChangeValue, 0) || math.Abs(point.ChangeValue) >= float64(math.MaxInt64)/1e4 || point.Amplitude < 0 || point.TurnoverRate < 0 {
+		return fmt.Errorf("invalid kline change or ratio at %s", point.SnapshotAt)
+	}
+	return nil
+}
+
 func validateKlinePrices(points []graymarket.StockKlinePoint, stock graymarket.RankRecord) error {
 	if len(points) != 48 {
 		return fmt.Errorf("expected 48 klines, got %d", len(points))
 	}
-	const tolerance = 0.0001
 	for _, point := range points {
-		for _, value := range []float64{point.OpenPrice, point.ClosePrice, point.HighPrice, point.LowPrice} {
-			if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) || value >= float64(math.MaxInt64)/1e4 {
-				return fmt.Errorf("invalid kline price at %s", point.SnapshotAt)
-			}
-		}
-		if point.HighPrice+tolerance < max(point.OpenPrice, point.ClosePrice) || point.LowPrice-tolerance > min(point.OpenPrice, point.ClosePrice) || point.HighPrice < point.LowPrice {
-			return fmt.Errorf("inconsistent kline OHLC at %s", point.SnapshotAt)
-		}
-		for _, value := range []float64{point.Amplitude, point.ChangePct, point.TurnoverRate} {
-			if math.IsNaN(value) || math.IsInf(value, 0) || math.Abs(value) >= float64(math.MaxInt64)/1e6 {
-				return fmt.Errorf("invalid kline ratio at %s", point.SnapshotAt)
-			}
-		}
-		if math.IsNaN(point.ChangeValue) || math.IsInf(point.ChangeValue, 0) || math.Abs(point.ChangeValue) >= float64(math.MaxInt64)/1e4 || point.Amplitude < 0 || point.TurnoverRate < 0 {
-			return fmt.Errorf("invalid kline change or ratio at %s", point.SnapshotAt)
+		if err := validateKlinePoint(point); err != nil {
+			return err
 		}
 	}
 	if !samePrice(points[0].OpenPrice, stock.OpenPrice) || !samePrice(maxKlinePrice(points), stock.HighPrice) || !samePrice(minKlinePrice(points), stock.LowPrice) || !samePrice(points[47].ClosePrice, stock.ClosePrice) {

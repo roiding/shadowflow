@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -625,7 +626,7 @@ func TestFetchSealedTodayAcceptsOpenMarketAndCachesSnapshot(testingT *testing.T)
 	}
 	cached, cacheError := thsClient.FetchSealedToday(context.Background(), limitup.ScopeDefault)
 	if cacheError != nil || cached.FetchedAt != snapshot.FetchedAt || requests != 2 {
-		testingT.Fatalf("expected a 15-second in-memory cache: %+v requests=%d err=%v", cached, requests, cacheError)
+		testingT.Fatalf("expected a 30-second in-memory cache: %+v requests=%d err=%v", cached, requests, cacheError)
 	}
 }
 
@@ -682,6 +683,132 @@ func TestFetchIntradayTodayReadsAllLivePools(t *testing.T) {
 	after := requests["/limit_up_pool"] + requests["/open_limit_pool"] + requests["/lower_limit_pool"]
 	if cacheError != nil || cached.FetchedAt != snapshot.FetchedAt || before != after {
 		t.Fatalf("expected full intraday cache: %+v requests=%d->%d err=%v", cached, before, after, cacheError)
+	}
+}
+
+func TestFetchIntradayTodaySharesConcurrentPoolRefresh(t *testing.T) {
+	openStatus := func(raw []byte) []byte {
+		page := strings.Replace(string(raw), `"id": "closed"`, `"id": "open"`, 1)
+		return []byte(strings.Replace(page, `"name": "已收盘"`, `"name": "交易中"`, 1))
+	}
+	sealedOne := openStatus(loadFixtureBytes(t, "sealed_page1.json"))
+	sealedTwo := openStatus(loadFixtureBytes(t, "sealed_page2.json"))
+	broken := openStatus(loadFixtureBytes(t, "broken_page1.json"))
+	down := openStatus(loadFixtureBytes(t, "down_page1.json"))
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var mu sync.Mutex
+	requests := 0
+	testServer := httptest.NewServer(http.HandlerFunc(func(responseWriter http.ResponseWriter, httpRequest *http.Request) {
+		mu.Lock()
+		requests++
+		first := requests == 1
+		mu.Unlock()
+		if first {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		responseWriter.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(httpRequest.URL.Path, "/limit_up_pool"):
+			if httpRequest.URL.Query().Get("page") == "1" {
+				_, _ = responseWriter.Write(sealedOne)
+			} else {
+				_, _ = responseWriter.Write(sealedTwo)
+			}
+		case strings.HasSuffix(httpRequest.URL.Path, "/open_limit_pool"):
+			_, _ = responseWriter.Write(broken)
+		case strings.HasSuffix(httpRequest.URL.Path, "/lower_limit_pool"):
+			_, _ = responseWriter.Write(down)
+		default:
+			http.Error(responseWriter, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer testServer.Close()
+	thsClient := NewClient(testServer.URL, testServer.Client()).
+		WithMinInterval(0).
+		WithPageLimit(2).
+		WithClock(fixedClock(time.Date(2026, 11, 5, 10, 42, 0, 0, limitup.Shanghai())))
+	type result struct {
+		snapshot limitup.IntradaySnapshot
+		err      error
+	}
+	results := make(chan result, 3)
+	for range 3 {
+		go func() {
+			snapshot, err := thsClient.FetchIntradayToday(context.Background(), limitup.ScopeDefault)
+			results <- result{snapshot: snapshot, err: err}
+		}()
+	}
+	<-started
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	for range 3 {
+		item := <-results
+		if item.err != nil || item.snapshot.FetchedAt.IsZero() || item.snapshot.TradeDate != "2026-11-05" {
+			t.Fatalf("concurrent cache waiter failed: %+v", item)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 4 {
+		t.Fatalf("concurrent callers must share one sealed/2-page/broken/down fetch, got %d requests", requests)
+	}
+}
+
+func TestFetchIntradayTodayCachesEachScopeIndependently(t *testing.T) {
+	openStatus := func(raw []byte) []byte {
+		page := strings.Replace(string(raw), `"id": "closed"`, `"id": "open"`, 1)
+		return []byte(strings.Replace(page, `"name": "已收盘"`, `"name": "交易中"`, 1))
+	}
+	sealedOne := openStatus(loadFixtureBytes(t, "sealed_page1.json"))
+	sealedTwo := openStatus(loadFixtureBytes(t, "sealed_page2.json"))
+	broken := openStatus(loadFixtureBytes(t, "broken_page1.json"))
+	down := openStatus(loadFixtureBytes(t, "down_page1.json"))
+	var mu sync.Mutex
+	requests := 0
+	testServer := httptest.NewServer(http.HandlerFunc(func(responseWriter http.ResponseWriter, httpRequest *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		responseWriter.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(httpRequest.URL.Path, "/limit_up_pool"):
+			if httpRequest.URL.Query().Get("page") == "1" {
+				_, _ = responseWriter.Write(sealedOne)
+			} else {
+				_, _ = responseWriter.Write(sealedTwo)
+			}
+		case strings.HasSuffix(httpRequest.URL.Path, "/open_limit_pool"):
+			_, _ = responseWriter.Write(broken)
+		case strings.HasSuffix(httpRequest.URL.Path, "/lower_limit_pool"):
+			_, _ = responseWriter.Write(down)
+		default:
+			http.Error(responseWriter, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer testServer.Close()
+	thsClient := NewClient(testServer.URL, testServer.Client()).
+		WithMinInterval(0).
+		WithPageLimit(2).
+		WithClock(fixedClock(time.Date(2026, 11, 5, 10, 42, 0, 0, limitup.Shanghai())))
+	for _, scope := range []string{
+		limitup.ScopeDefault,
+		limitup.ScopeExpanded,
+		limitup.ScopeDefault,
+		limitup.ScopeExpanded,
+	} {
+		if _, err := thsClient.FetchIntradayToday(context.Background(), scope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 8 {
+		t.Fatalf("each trade-date+scope must have one cached pool snapshot, got %d requests", requests)
 	}
 }
 

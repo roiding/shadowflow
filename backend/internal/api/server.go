@@ -198,7 +198,8 @@ func New(store repository.Store, calendar *tradingcalendar.Calendar, logger *slo
 			r.Get("/boards/{type}/{code}/quotes", server.boardQuotes)
 			r.Get("/stocks/{code}/boards", server.stockBoards)
 			r.Get("/stocks/{code}/research-5m", server.stockResearch)
-			r.Get("/relations/changes", server.relationChanges)
+			r.Get("/relations/status", server.relationSyncStatus)
+			r.Get("/relations/changes", server.relationChangesWithStatus)
 			r.Get("/research/export", server.exportResearch)
 			r.Get("/research/daily-close/export", server.exportDailyClose)
 			r.Get("/research/quality", server.quality)
@@ -210,6 +211,7 @@ func New(store repository.Store, calendar *tradingcalendar.Calendar, logger *slo
 			r.With(scanGate).Post("/focus/scan", server.focusScan)
 			r.With(limitUpGate).Get("/limit-up/overview", server.limitUpOverview)
 			r.With(limitUpGate).Get("/limit-up/stocks/{code}", server.limitUpStock)
+			r.With(limitUpGate).Get("/limit-up/stocks/{code}/dark-money", server.limitUpTodayDarkMoney)
 			r.With(limitUpGate).Get("/limit-up/today-network", server.limitUpTodayNetwork)
 			r.Get("/limit-up/quality", server.limitUpQuality)
 			r.Get("/limit-up/focus", server.thsFocus)
@@ -281,10 +283,14 @@ func (s *Server) stockBoards(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: relations, Meta: map[string]any{
-		"as_of": asOf, "stock_code": code, "relation_source": graymarket.RelationSourceQuoteClist,
-		"relation_scope": graymarket.RelationScopeBoardConstituents,
-	}})
+	meta, err := s.RelationFreshnessMeta(r.Context(), asOf)
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	meta["stock_code"], meta["relation_source"] = code, graymarket.RelationSourceQuoteClist
+	meta["relation_scope"] = graymarket.RelationScopeBoardConstituents
+	writeJSON(w, http.StatusOK, envelope{Data: relations, Meta: meta})
 }
 
 func (s *Server) stockResearch(w http.ResponseWriter, r *http.Request) {
@@ -298,17 +304,12 @@ func (s *Server) stockResearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	revisionID := strings.TrimSpace(r.URL.Query().Get("revision_id"))
-	var points []graymarket.StockResearchPoint
-	var err error
-	if revisionID == "" {
-		points, err = s.store.StockResearchSeries(r.Context(), code, tradeDate)
-	} else {
-		points, err = s.store.StockResearchRevisionSeries(r.Context(), revisionID, code)
-	}
+	bundle, err := s.readStockResearchBundle(r.Context(), tradeDate, code, revisionID)
 	if err != nil {
 		s.internalError(w, err)
 		return
 	}
+	points := bundle.Points
 	klinePoints := 0
 	for _, point := range points {
 		if point.KlineAvailable {
@@ -316,8 +317,9 @@ func (s *Server) stockResearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: points, Meta: map[string]any{
-		"trade_date": tradeDate, "stock_code": code, "interval": "5m",
+		"trade_date": bundle.TradeDate, "stock_code": code, "interval": "5m",
 		"money_points": len(points), "kline_points": klinePoints, "revision_id": revisionID,
+		"kline_quality": bundle.Quality, "volume_unit": "lot_100_shares",
 	}})
 }
 
@@ -340,10 +342,14 @@ func (s *Server) boardStocks(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: relations, Meta: map[string]any{
-		"as_of": asOf, "board_type": boardType, "board_code": boardCode,
-		"relation_source": graymarket.RelationSourceQuoteClist, "relation_scope": graymarket.RelationScopeBoardConstituents,
-	}})
+	meta, err := s.RelationFreshnessMeta(r.Context(), asOf)
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	meta["board_type"], meta["board_code"] = boardType, boardCode
+	meta["relation_source"], meta["relation_scope"] = graymarket.RelationSourceQuoteClist, graymarket.RelationScopeBoardConstituents
+	writeJSON(w, http.StatusOK, envelope{Data: relations, Meta: meta})
 }
 
 type boardStockQuote struct {
@@ -431,6 +437,14 @@ func (s *Server) boardQuotes(w http.ResponseWriter, r *http.Request) {
 		"limit_up_stats_days": 365, "limit_up_stats_from_date": "", "limit_up_stats_as_of": asOf,
 		"limit_up_stats_first_date": "", "limit_up_stats_latest_date": "", "limit_up_stats_observed_days": 0,
 		"limit_up_stats_available": false, "limit_up_stats_scope": limitup.ScopeDefault,
+	}
+	freshness, err := s.RelationFreshnessMeta(r.Context(), asOf)
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	for key, value := range freshness {
+		meta[key] = value
 	}
 	statsScope := s.limitUpScope
 	if statsScope == "" {
@@ -996,6 +1010,15 @@ func (s *Server) futureLabels(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	includeUnqualified := false
+	if value := r.URL.Query().Get("include_unqualified"); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_include_unqualified", "include_unqualified must be true or false")
+			return
+		}
+		includeUnqualified = parsed
+	}
 	horizon := 0
 	if value := r.URL.Query().Get("horizon"); value != "" {
 		parsed, err := strconv.Atoi(value)
@@ -1015,8 +1038,8 @@ func (s *Server) futureLabels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	targetRevisionID := strings.TrimSpace(r.URL.Query().Get("target_revision_id"))
-	labels, err := s.store.FutureReturnLabels(r.Context(), tradeDate,
-		strings.TrimSpace(r.URL.Query().Get("revision_id")), targetRevisionID, horizon)
+	labels, err := s.store.FutureReturnLabelsByStatus(r.Context(), tradeDate,
+		strings.TrimSpace(r.URL.Query().Get("revision_id")), targetRevisionID, horizon, "")
 	if err != nil {
 		s.internalError(w, err)
 		return
@@ -1030,9 +1053,25 @@ func (s *Server) futureLabels(w http.ResponseWriter, r *http.Request) {
 		}
 		labels = filtered
 	}
+	qualified := make([]repository.FutureReturnLabel, 0, len(labels))
+	unqualifiedCount := 0
+	for _, label := range labels {
+		if label.LabelStatus != "qualified" {
+			unqualifiedCount++
+			if !includeUnqualified {
+				continue
+			}
+		}
+		qualified = append(qualified, label)
+	}
+	labels = qualified
 	writeJSON(w, http.StatusOK, envelope{Data: labels, Meta: map[string]any{
 		"count": len(labels), "trade_date": tradeDate, "rank_type": rankType,
 		"horizon": horizon, "target_revision_id": targetRevisionID,
+		"include_unqualified": includeUnqualified, "unqualified_count": unqualifiedCount,
+		"corporate_actions_available": false, "return_basis": "unadjusted_close_price_change",
+		"extrema_basis": "daily_closes_only", "training_ready": false,
+		"status": "corporate_actions_missing",
 	}})
 }
 
@@ -1336,6 +1375,10 @@ func marketStatus(value time.Time) string {
 }
 
 func (s *Server) internalError(w http.ResponseWriter, err error) {
+	if errors.Is(err, repository.ErrRevisionUnavailable) {
+		writeError(w, http.StatusConflict, "revision_not_materialized", "the requested archive revision no longer has matching raw data; use its metadata or a current sealed revision")
+		return
+	}
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "the requested resource does not exist")
 		return

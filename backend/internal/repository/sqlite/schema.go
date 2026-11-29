@@ -266,6 +266,7 @@ CREATE TABLE IF NOT EXISTS daily_feature_set (
     trade_date TEXT NOT NULL,
     feature_version TEXT NOT NULL,
     source_revisions_json TEXT NOT NULL,
+    calendar_window_json TEXT NOT NULL DEFAULT '[]',
     generated_at TEXT NOT NULL
 );
 

@@ -160,6 +160,37 @@ func AddBoardThemeFallbacks(
 	return result
 }
 
+// BoardEligibleStockCodes returns the subset of sealed stock codes that have
+// at least one usable board label in the same board universe used for U and
+// m. This is the S term in e=S*m/U; eligibility is independent of whether a
+// stock happens to be a member of the direction being evaluated.
+func BoardEligibleStockCodes(
+	codes []string,
+	relations []BoardMembership,
+	boardCounts map[string]int,
+	boardDocuments int,
+) []string {
+	byStock := make(map[string][]BoardMembership)
+	for _, relation := range relations {
+		byStock[relation.StockCode] = append(byStock[relation.StockCode], relation)
+	}
+	result := make([]string, 0, len(codes))
+	seen := make(map[string]struct{}, len(codes))
+	for _, code := range codes {
+		if code == "" {
+			continue
+		}
+		if _, duplicate := seen[code]; duplicate {
+			continue
+		}
+		seen[code] = struct{}{}
+		if len(selectFallbackBoards(byStock[code], boardCounts, boardDocuments)) > 0 {
+			result = append(result, code)
+		}
+	}
+	return result
+}
+
 func selectFallbackBoards(
 	relations []BoardMembership,
 	boardCounts map[string]int,

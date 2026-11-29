@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/roiding/shadowflow/internal/graymarket"
+	"github.com/roiding/shadowflow/internal/tradingcalendar"
 )
 
 var ErrArchiveIncomplete = errors.New("archive is incomplete")
@@ -13,6 +14,15 @@ var ErrArchiveIncomplete = errors.New("archive is incomplete")
 // ErrNotFound marks lookups for entities that do not exist (e.g. an unknown
 // revision id) so the API can answer 404 instead of a logged 500.
 var ErrNotFound = errors.New("not found")
+
+// ErrRevisionUnavailable marks a known revision whose raw materialization is
+// no longer current, complete, and hash-equivalent. Metadata remains readable,
+// but revision-scoped raw datasets cannot be replayed under that identity.
+var ErrRevisionUnavailable = errors.New("revision unavailable")
+
+// ErrRelationScanRejected distinguishes invalid complete source data from a
+// transient publication failure; a rejected checkpoint must be fetched again.
+var ErrRelationScanRejected = errors.New("relation scan rejected")
 
 type RunStatus string
 
@@ -113,6 +123,7 @@ type DailyFeatureSet struct {
 	TradeDate       string            `json:"trade_date"`
 	FeatureVersion  string            `json:"feature_version"`
 	SourceRevisions []ArchiveRevision `json:"source_revisions"`
+	CalendarWindow  []string          `json:"calendar_window"`
 	GeneratedAt     time.Time         `json:"generated_at"`
 }
 
@@ -167,7 +178,16 @@ type FutureReturnLabel struct {
 	MaxFavorableReturn     float64             `json:"max_favorable_return"`
 	MaxAdverseReturn       float64             `json:"max_adverse_return"`
 	LabelVersion           string              `json:"label_version"`
-	GeneratedAt            time.Time           `json:"generated_at"`
+	// LabelStatus qualifies the price basis of every rate in this row.
+	// "unqualified_raw_close" means raw unadjusted closes: split and
+	// dividend effects are baked into the numbers until corporate-action
+	// data lands in the archive.
+	LabelStatus string `json:"label_status"`
+	// PathCloseDays is how many archived daily closes sit between the
+	// signal and the target, target included. Fewer than horizon means the
+	// max/min path sampled an incomplete window.
+	PathCloseDays int       `json:"path_close_days"`
+	GeneratedAt   time.Time `json:"generated_at"`
 }
 
 type MaintenanceResult struct {
@@ -233,6 +253,19 @@ type RelationApplyResult struct {
 	BaselineBuilt bool
 }
 
+// RelationCheckpoint describes durable, unpublished progress for one actual
+// observation day. It is not a completed membership snapshot.
+type RelationCheckpoint struct {
+	TradeDate       string     `json:"trade_date"`
+	CatalogSHA256   string     `json:"catalog_sha256"`
+	TotalBoards     int        `json:"total_boards"`
+	CompletedBoards int        `json:"completed_boards"`
+	RelationCount   int        `json:"relation_count"`
+	FirstObservedAt *time.Time `json:"first_observed_at,omitempty"`
+	LastObservedAt  *time.Time `json:"last_observed_at,omitempty"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
 type Store interface {
 	Close() error
 	SaveIntraday(context.Context, string, graymarket.RankSnapshot, bool) error
@@ -267,7 +300,9 @@ type Store interface {
 	ArchiveRevisions(context.Context, string) ([]ArchiveRevision, error)
 	DailyFeatures(context.Context, string, string, graymarket.RankType) ([]DailyFeature, DailyFeatureSet, error)
 	FutureReturnLabels(context.Context, string, string, string, int) ([]FutureReturnLabel, error)
+	FutureReturnLabelsByStatus(context.Context, string, string, string, int, string) ([]FutureReturnLabel, error)
 	RebuildAnalytics(context.Context, string) error
+	WithAnalyticsCalendar(*tradingcalendar.Calendar)
 	Maintain(context.Context, time.Time, int, int) (MaintenanceResult, error)
 	StartRun(context.Context, CollectionRun) error
 	FinishRun(context.Context, CollectionRun) error
@@ -278,6 +313,27 @@ type Store interface {
 	ApplyRelationScan(context.Context, string, string, time.Time) (RelationApplyResult, error)
 	FailRelationSync(context.Context, RelationSyncRun) error
 	HasSuccessfulRelationSync(context.Context, string) (bool, error)
+	// LastSuccessfulRelationSync returns the newest successful relation run
+	// whose trade date is not after asOf. It is the single source of truth
+	// for relation freshness so point-in-time queries can never borrow a
+	// later success.
+	LastSuccessfulRelationSync(context.Context, string) (*RelationSyncRun, error)
+	// LastFailedRelationSyncRun returns the newest failed relation run whose
+	// trade date is not after asOf, for surfacing silent sync failures.
+	LastFailedRelationSyncRun(context.Context, string) (*RelationSyncRun, error)
+	// LastRelationSyncRunForDate returns the newest run of any status for
+	// exactly tradeDate.
+	LastRelationSyncRunForDate(context.Context, string) (*RelationSyncRun, error)
+	// LastFailedRelationSyncRunForDate returns the newest failed or partial
+	// run for exactly tradeDate.
+	LastFailedRelationSyncRunForDate(context.Context, string) (*RelationSyncRun, error)
+	// LastRelationSyncRun returns the newest relation run of any status whose
+	// trade date is not after asOf.
+	LastRelationSyncRun(context.Context, string) (*RelationSyncRun, error)
+	// RecentRelationSyncRuns returns the newest relation runs not after asOf,
+	// newest first, for run summaries.
+	RecentRelationSyncRuns(context.Context, string, int) ([]RelationSyncRun, error)
+	RelationCheckpoint(context.Context, string) (*RelationCheckpoint, error)
 	StockBoardRelations(context.Context, string, string) ([]graymarket.StockBoardRelation, error)
 	BoardStockRelations(context.Context, graymarket.BoardType, string, string) ([]graymarket.StockBoardRelation, error)
 	BoardStockRelationsBatch(context.Context, graymarket.BoardType, []string, string) ([]graymarket.StockBoardRelation, error)

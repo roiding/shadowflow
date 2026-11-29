@@ -146,23 +146,60 @@ type MoneyPoint struct {
 }
 
 type StockKlinePoint struct {
-	TradeDate    string    `json:"trade_date"`
-	SnapshotAt   time.Time `json:"snapshot_at"`
-	Market       int64     `json:"market"`
-	Code         string    `json:"code"`
-	Source       string    `json:"source"`
-	OpenPrice    float64   `json:"open_price"`
-	HighPrice    float64   `json:"high_price"`
-	LowPrice     float64   `json:"low_price"`
-	ClosePrice   float64   `json:"close_price"`
-	Volume       int64     `json:"volume"`
-	Turnover     int64     `json:"turnover"`
-	Amplitude    float64   `json:"amplitude"`
-	ChangePct    float64   `json:"change_pct"`
-	ChangeValue  float64   `json:"change_value"`
-	TurnoverRate float64   `json:"turnover_rate"`
-	FetchedAt    time.Time `json:"fetched_at"`
+	TradeDate          string            `json:"trade_date"`
+	SnapshotAt         time.Time         `json:"snapshot_at"`
+	Market             int64             `json:"market"`
+	Code               string            `json:"code"`
+	Source             string            `json:"source"`
+	OpenPrice          float64           `json:"open_price"`
+	HighPrice          float64           `json:"high_price"`
+	LowPrice           float64           `json:"low_price"`
+	ClosePrice         float64           `json:"close_price"`
+	Volume             int64             `json:"volume"`
+	Turnover           int64             `json:"turnover"`
+	Amplitude          float64           `json:"amplitude"`
+	ChangePct          float64           `json:"change_pct"`
+	ChangeValue        float64           `json:"change_value"`
+	TurnoverRate       float64           `json:"turnover_rate"`
+	FetchedAt          time.Time         `json:"fetched_at"`
+	ParserVersion      string            `json:"parser_version,omitempty"`
+	ValidationStatus   string            `json:"validation_status,omitempty"`
+	SourceVolumeShares *int64            `json:"source_volume_shares,omitempty"`
+	Corrections        []KlineCorrection `json:"corrections,omitempty"`
 }
+
+// KlineCorrection preserves the supplier values whenever a certified
+// secondary observation is used to correct an auction boundary.
+type KlineCorrection struct {
+	SnapshotAt time.Time   `json:"snapshot_at"`
+	Reason     string      `json:"reason"`
+	Evidence   string      `json:"evidence"`
+	Original   KlineValues `json:"original"`
+	Corrected  KlineValues `json:"corrected"`
+}
+
+type KlineValues struct {
+	OpenPrice  float64 `json:"open_price"`
+	HighPrice  float64 `json:"high_price"`
+	LowPrice   float64 `json:"low_price"`
+	ClosePrice float64 `json:"close_price"`
+	Volume     int64   `json:"volume"`
+	Turnover   int64   `json:"turnover"`
+}
+
+func (p StockKlinePoint) Values() KlineValues {
+	return KlineValues{OpenPrice: p.OpenPrice, HighPrice: p.HighPrice, LowPrice: p.LowPrice,
+		ClosePrice: p.ClosePrice, Volume: p.Volume, Turnover: p.Turnover}
+}
+
+const (
+	KlineParserVersion    = "stock-kline-v3-native-only"
+	KlineDailyVerified    = "daily_ohlc_verified"
+	KlineDailyCorrected   = "daily_ohlc_corrected"
+	KlineDailyUnchecked   = "daily_ohlc_unchecked"
+	KlineDailyMismatch    = "daily_ohlc_mismatch"
+	KlineLegacyUnverified = "legacy_unverified"
+)
 
 const (
 	KlineSourceFiveMinute = "stock_kline_5m"

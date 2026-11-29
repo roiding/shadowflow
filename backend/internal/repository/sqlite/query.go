@@ -161,11 +161,16 @@ func (s *Store) ResearchSeries(ctx context.Context, rankType graymarket.RankType
 }
 
 func (s *Store) BoardResearchRevisionSeries(ctx context.Context, revisionID string, rankType graymarket.RankType, code string) ([]graymarket.RankRecord, error) {
-	tradeDate, err := archiveTradeDateByRevision(ctx, s.readDB(), revisionID)
+	tx, err := s.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.readDB().QueryContext(ctx, `SELECT snapshot_at,trade_date,rank_type,rank,market,code,name,
+	defer tx.Rollback()
+	tradeDate, err := archiveTradeDateByRevision(ctx, tx, revisionID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT snapshot_at,trade_date,rank_type,rank,market,code,name,
 dark_money,regular_money,main_money_inflow,money_available,source_time,fetched_at
 FROM board_money_5m WHERE trade_date=? AND rank_type=? AND code=?
 ORDER BY snapshot_at,rank`, tradeDate, string(rankType), code)
@@ -187,11 +192,16 @@ FROM stock_research_5m WHERE trade_date=? AND code=? ORDER BY minute_index`, tra
 }
 
 func (s *Store) StockResearchRevisionSeries(ctx context.Context, revisionID, code string) ([]graymarket.StockResearchPoint, error) {
-	tradeDate, err := archiveTradeDateByRevision(ctx, s.readDB(), revisionID)
+	tx, err := s.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.readDB().QueryContext(ctx, `SELECT minute_index,market,code,money_rank,dark_money,regular_money,main_money_inflow,money_available,
+	defer tx.Rollback()
+	tradeDate, err := archiveTradeDateByRevision(ctx, tx, revisionID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT minute_index,market,code,money_rank,dark_money,regular_money,main_money_inflow,money_available,
 open_price_e4,high_price_e4,low_price_e4,close_price_e4,volume,turnover,amplitude_ppm,change_pct_ppm,
 change_value_e4,turnover_rate_ppm,kline_available
 FROM stock_research_5m WHERE trade_date=? AND code=? ORDER BY minute_index`, tradeDate, code)
@@ -329,7 +339,12 @@ func (s *Store) DailyClosePage(ctx context.Context, rankType graymarket.RankType
 }
 
 func (s *Store) DailyCloseRevisionPage(ctx context.Context, revisionID string, rankType graymarket.RankType, search, sort string, descending bool, limit, offset int) ([]graymarket.RankRecord, int, error) {
-	tradeDate, err := archiveTradeDateByRevision(ctx, s.readDB(), revisionID)
+	tx, err := s.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	tradeDate, err := archiveTradeDateByRevision(ctx, tx, revisionID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -355,11 +370,11 @@ func (s *Store) DailyCloseRevisionPage(ctx context.Context, revisionID string, r
 		args = append(args, searchArgs...)
 	}
 	var total int
-	if err := s.readDB().QueryRowContext(ctx, `SELECT count(*) FROM rank_snapshot WHERE `+where, args...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM rank_snapshot WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	args = append(args, limit, offset)
-	rows, err := s.readDB().QueryContext(ctx, `SELECT `+recordColumns+` FROM rank_snapshot WHERE `+where+
+	rows, err := tx.QueryContext(ctx, `SELECT `+recordColumns+` FROM rank_snapshot WHERE `+where+
 		` ORDER BY `+column+` `+direction+`,rank ASC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, 0, err
@@ -421,11 +436,16 @@ ORDER BY CASE rank_type WHEN 'industry' THEN 1 WHEN 'concept' THEN 2 ELSE 3 END,
 }
 
 func (s *Store) DailyCloseRevisionRecords(ctx context.Context, revisionID string) ([]graymarket.RankRecord, error) {
-	tradeDate, err := archiveTradeDateByRevision(ctx, s.readDB(), revisionID)
+	tx, err := s.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.readDB().QueryContext(ctx, `SELECT `+recordColumns+` FROM rank_snapshot
+	defer tx.Rollback()
+	tradeDate, err := archiveTradeDateByRevision(ctx, tx, revisionID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+recordColumns+` FROM rank_snapshot
 WHERE trade_date=? AND snapshot_kind='daily_close'
 ORDER BY CASE rank_type WHEN 'industry' THEN 1 WHEN 'concept' THEN 2 ELSE 3 END,rank`, tradeDate)
 	if err != nil {

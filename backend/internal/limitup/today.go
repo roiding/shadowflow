@@ -10,43 +10,28 @@ import (
 )
 
 const (
-	// TodayCoreWeight* sum to one. Keeping the weights in code makes the
-	// API's "core score" reproducible instead of an unexplained rank.
+	// TodayScoreVersion marks the low-request v2 ranking: today's three event
+	// pools plus local history decide the order, and live quotes only fill
+	// display fields for the final Top N. It must change whenever the
+	// ranking formula changes meaning.
+	TodayScoreVersion = "today-core-v2"
+	TodayRankBasis    = "live_events_local_history"
+
+	// Membership in the direction is the 60% base; the 40% boost comes only
+	// from same-theme co-seal days inside the selected history window.
+	TodayMembershipBase         = 0.60
+	TodayMembershipHistoryBoost = 0.40
+	TodayCommonDayDecay         = 5.0
+	// A candidate currently sitting in the broken pool keeps 80% of its
+	// score. This is the initial rule carried over from the previous design.
+	TodayBrokenCandidateDiscount = 0.8
+
+	// TodayCoreWeight* still shape the sealed-member core score shown in the
+	// member panel. They are not part of the candidate ranking.
 	TodayCoreWeightStrength  = 0.35
 	TodayCoreWeightCoverage  = 0.25
 	TodayCoreWeightNeighbors = 0.20
 	TodayCoreWeightTheme     = 0.20
-
-	// TodayCandidateWeight* rank stocks that are not sealed today. They sum to
-	// one in live mode. There is deliberately no "recently limited up" term:
-	// that made a stock's own limit-up frequency look like today's mainline.
-	TodayCandidateWeightLive     = 0.30
-	TodayCandidateWeightMainline = 0.40
-	TodayCandidateWeightHistory  = 0.20
-	TodayCandidateWeightCoverage = 0.10
-
-	// The live confirmation is a support-quality check, not a race to the limit.
-	// Progress toward the limit is only used to distinguish an early move from
-	// a flat stock; remaining room is a separate positive factor.
-	TodayLiveWeightStart    = 0.30
-	TodayLiveWeightRoom     = 0.20
-	TodayLiveWeightTurnover = 0.15
-	TodayLiveWeightVolume   = 0.10
-	TodayLiveWeightFlow     = 0.10
-	TodayLiveWeightDark     = 0.15
-	// A stock needs its own same-minute history before a percentile is
-	// meaningful. Missing samples are left out and the remaining live
-	// components are renormalised instead of borrowing another stock's scale.
-	TodayLiveHistoryMinimumSamples = 5
-	// Keep the self-history window fixed so the intraday view does not depend
-	// on an ever-growing local archive. The hot database must retain at least
-	// this many trading days for the full window to be available.
-	TodayLiveHistoryWindowDays = 20
-
-	// Risk is a bounded discount, not a positive score component. A clean
-	// candidate keeps its full score; ST, low liquidity and other flags can
-	// reduce it by at most 15%.
-	TodayCandidateMaxRiskDiscount = 0.15
 )
 
 type todayPair struct {
@@ -67,13 +52,17 @@ type TodayInput struct {
 	// is the primary clustering source for today's mainline; Eastmoney board
 	// relations are intentionally not part of this path.
 	ThemeProfiles map[string]ThemeStockProfile
-	// LiveQuotes is the optional intraday quote snapshot used to confirm
-	// spillover candidates. When it is nil the endpoint still returns the
-	// historical view, but marks the response as not live-confirmed.
+	// ThemeUniverse carries the labeled-universe statistics (U, per-theme m)
+	// behind the fixed-range direction strength. It must be built from the
+	// same scope and cross-section as ThemeProfiles.
+	ThemeUniverse ThemeUniverse
+	// ThemeDayMembership loads per-day classification records for the
+	// mainline themes. Same-theme co-seal evidence requires the label to have
+	// been written on that archive day; today's index never rewrites history.
+	ThemeDayMembership ThemeDayMembershipReader
+	// LiveQuotes is the optional intraday quote snapshot used to fill display
+	// fields. Quotes never change the score or the order.
 	LiveQuotes map[string]LiveQuote
-	// LiveDarkMoney is the current same-day dark-money tick for each
-	// candidate. It is optional because upstream may not expose every stock.
-	LiveDarkMoney map[string]LiveDarkMoney
 	// CandidateHistory contains each candidate's own historical samples at
 	// the same intraday minute. It is intentionally per-stock: turnover and
 	// fund-flow levels are not comparable across stocks.
@@ -450,7 +439,12 @@ func AnalyzeToday(ctx context.Context, input TodayInput) (TodayNetwork, error) {
 		themeMainline = ComputeThemeMainline(
 			membersOut, input.ThemeProfiles, input.Snapshot.FetchedAt,
 			input.Snapshot.BrokenEvents, input.Snapshot.DownEvents,
+			input.ThemeUniverse,
 		)
+	}
+	dayMembership, err := loadTodayThemeDayMembership(ctx, input, themeMainline)
+	if err != nil {
+		return TodayNetwork{}, err
 	}
 	candidatesOut := buildTodayCandidates(candidatePairs, members, coreByCode, len(membersOut),
 		len(historyDays), input.MinOverlap,
@@ -458,10 +452,6 @@ func AnalyzeToday(ctx context.Context, input TodayInput) (TodayNetwork, error) {
 	if len(themeMainline) > 0 {
 		candidatesOut = applyTodayThemeProfiles(candidatesOut, themeMainline, input.ThemeProfiles,
 			members, allSealDates, allTouchDates, lastSealDate, candidatePairs, input.MinOverlap)
-	}
-	maxCandidateHistory := 0.0
-	for _, candidate := range candidatesOut {
-		maxCandidateHistory = math.Max(maxCandidateHistory, candidate.HistoryScore)
 	}
 	if input.CandidateFilter != nil {
 		filtered := make([]TodayCandidate, 0, len(input.CandidateFilter))
@@ -472,8 +462,13 @@ func AnalyzeToday(ctx context.Context, input TodayInput) (TodayNetwork, error) {
 		}
 		candidatesOut = filtered
 	}
-	candidatesOut = scoreTodayCandidates(candidatesOut, input.LiveQuotes, input.CandidateHistory, input.LiveDarkMoney, maxCandidateHistory)
-	mainlineCandidates := buildMainlineCandidateGroups(candidatesOut, themeMainline, input.CandidateLimit, input.LiveQuotes != nil)
+	brokenCodes := make(map[string]struct{}, len(input.Snapshot.BrokenEvents))
+	for _, event := range input.Snapshot.BrokenEvents {
+		brokenCodes[event.Code] = struct{}{}
+	}
+	candidatesOut = scoreTodayCandidatesV2(candidatesOut, input.LiveQuotes,
+		allSealDates, dayMembership, brokenCodes)
+	mainlineCandidates := buildMainlineCandidateGroups(candidatesOut, themeMainline, input.CandidateLimit)
 	mainlineIntersections := buildMainlineIntersections(themeMainline)
 	if !input.IncludeAllCandidates && len(candidatesOut) > input.CandidateLimit {
 		candidatesOut = candidatesOut[:input.CandidateLimit]
@@ -548,6 +543,8 @@ func AnalyzeToday(ctx context.Context, input TodayInput) (TodayNetwork, error) {
 		Coverage: coverage, HistoryAvailable: len(historyDays) > 0,
 		Members: membersOut, Cores: cores,
 		Candidates: candidatesOut, CandidateLimit: input.CandidateLimit,
+		ScoreVersion: TodayScoreVersion, RankBasis: TodayRankBasis,
+		DarkMoneyRequestedCount: 0, CommonLimitUpDays: len(historyDays),
 		MainlineThemes: []MainlineTheme{}, ThemeMainline: themeMainline,
 		MainlineCandidates: mainlineCandidates, MainlineIntersections: mainlineIntersections,
 		LiveCandidate: liveCandidate, LiveUnavailable: liveUnavailable,
@@ -722,43 +719,128 @@ func buildTodayCandidates(
 	return result
 }
 
-// scoreTodayCandidates blends live confirmation, explicit limit-up chart mainline
-// membership, historical specificity and coverage. Risk is applied as a
-// bounded discount instead of a positive component. When live quotes were not
-// requested, the remaining weights are renormalised so a historical-only view
-// is still ordered explicitly as such.
-func scoreTodayCandidates(
+// loadTodayThemeDayMembership fetches the per-day classification records for
+// the current mainline themes over the history window. Without them the
+// candidates keep their membership base score and H degrades to zero; the
+// reader failing is a hard error so the caller surfaces it instead of
+// silently presenting membership-only ranks as fully evidenced.
+func loadTodayThemeDayMembership(
+	ctx context.Context, input TodayInput, mainline []ThemeCluster,
+) (map[string]map[string][]string, error) {
+	if input.ThemeDayMembership == nil || len(mainline) == 0 || input.HistoryFrom == "" {
+		return nil, nil
+	}
+	themeCodes := make([]string, 0, len(mainline))
+	for _, cluster := range mainline {
+		themeCodes = append(themeCodes, cluster.Code)
+	}
+	asOf := input.Snapshot.ArchivedThrough
+	if asOf == "" {
+		asOf = input.Snapshot.TradeDate
+	}
+	return input.ThemeDayMembership.ReadThemeDayMembership(
+		ctx, input.HistoryFrom, asOf, input.Snapshot.Scope, themeCodes,
+	)
+}
+
+// todayThemeCommonDays returns K (the deduplicated union of same-theme
+// co-seal days over qualified member edges) and the number of qualified
+// edges. An edge qualifies only with at least two common days, and a day
+// counts only when the per-day classification record contained both stocks
+// under this theme; today's accumulated index never rewrites history.
+func todayThemeCommonDays(
+	candidateCode string,
+	cluster ThemeCluster,
+	sealDates map[string]map[string]struct{},
+	membership map[string]map[string][]string,
+) (int, int) {
+	if len(membership) == 0 {
+		return 0, 0
+	}
+	themeDays := membership[cluster.Code]
+	if len(themeDays) == 0 {
+		return 0, 0
+	}
+	candidateDays := sealDates[candidateCode]
+	if len(candidateDays) == 0 {
+		return 0, 0
+	}
+	union := make(map[string]struct{})
+	qualifiedEdges := 0
+	for _, member := range cluster.MemberCodes {
+		if member == candidateCode {
+			continue
+		}
+		memberDays := sealDates[member]
+		if len(memberDays) == 0 {
+			continue
+		}
+		edgeDays := make([]string, 0, 4)
+		for date := range candidateDays {
+			if _, sealed := memberDays[date]; !sealed {
+				continue
+			}
+			codes, classified := themeDays[date]
+			if !classified {
+				continue
+			}
+			hasCandidate, hasMember := false, false
+			for _, code := range codes {
+				if code == candidateCode {
+					hasCandidate = true
+				}
+				if code == member {
+					hasMember = true
+				}
+				if hasCandidate && hasMember {
+					break
+				}
+			}
+			if hasCandidate && hasMember {
+				edgeDays = append(edgeDays, date)
+			}
+		}
+		if len(edgeDays) < 2 {
+			continue
+		}
+		qualifiedEdges++
+		for _, date := range edgeDays {
+			union[date] = struct{}{}
+		}
+	}
+	return len(union), qualifiedEdges
+}
+
+// scoreTodayCandidatesV2 implements the low-request ranking. Membership in a
+// live direction gives E = M·(0.60+0.40·H); E is split across the n sealed
+// members; each member contributes its strongest single quota, so repeated
+// labels over the same sealed members cannot stack evidence; the final score
+// combines the member union with diminishing returns. Live quotes and dark
+// money only fill display fields and never touch the score, so quote
+// availability cannot change the order.
+func scoreTodayCandidatesV2(
 	candidates []TodayCandidate,
 	live map[string]LiveQuote,
-	history map[string]CandidateHistoryMetrics,
-	darkMoney map[string]LiveDarkMoney,
-	maxHistoryOverride ...float64,
+	sealDates map[string]map[string]struct{},
+	dayMembership map[string]map[string][]string,
+	brokenCodes map[string]struct{},
 ) []TodayCandidate {
 	if len(candidates) == 0 {
 		return candidates
 	}
-	maxHistory := 0.0
-	if len(maxHistoryOverride) > 0 {
-		maxHistory = maxHistoryOverride[0]
-	} else {
-		for _, candidate := range candidates {
-			maxHistory = math.Max(maxHistory, candidate.HistoryScore)
-		}
-	}
-	liveMode := live != nil
+	kept := make([]TodayCandidate, 0, len(candidates))
 	for index := range candidates {
 		candidate := &candidates[index]
-		candidate.MainlineScore = candidate.ThemeScore
 		candidate.MainlineCodes = make([]string, 0, len(candidate.themeFits))
+		candidate.ThemeEvidence = []TodayThemeEvidence{}
+		candidate.MainlineScore = 0
 		candidate.MainlineFit = 0
+		candidate.HistoryScore = 0
 		for _, fit := range candidate.themeFits {
 			candidate.MainlineCodes = append(candidate.MainlineCodes, fit.Cluster.Code)
-			candidate.MainlineFit = math.Max(candidate.MainlineFit, fit.Fit)
 		}
 		candidate.CrossMainlineCount = len(candidate.MainlineCodes)
-		candidate.HistoryScore = normalise(candidate.HistoryScore, maxHistory)
 		candidate.LimitRatio = limitUpRatio(candidate.Code) * 100
-		candidate.RiskFlags = []string{}
 		candidate.TurnoverPercentile = nil
 		candidate.MainFlowPercentile = nil
 		candidate.DarkFlowPercentile = nil
@@ -768,121 +850,79 @@ func scoreTodayCandidates(
 		candidate.TurnoverHistoryDays = 0
 		candidate.MainFlowHistoryDays = 0
 		candidate.DarkFlowHistoryDays = 0
-		candidate.LiveAvailable = populateLiveCandidate(candidate, live)
-		if candidate.LiveAvailable {
-			if dark, exists := darkMoney[candidate.Code]; exists && dark.Available &&
-				candidate.TurnoverAmount != nil && *candidate.TurnoverAmount > 0 {
-				amount := dark.DarkMoney
-				percent := amount / *candidate.TurnoverAmount * 100
-				candidate.DarkMoney = &amount
-				candidate.DarkMoneyPct = &percent
-				candidate.darkMoneyAvailable = true
-			}
+		candidate.BrokenDiscount = 0
+		if len(candidate.themeFits) == 0 {
+			// Candidates without explicit membership in a live direction have
+			// no rankable evidence in v2; they are not shown as zero-score
+			// rows pretending to be ranked.
+			continue
 		}
-		if liveMode && !candidate.LiveAvailable {
+		memberQuota := make(map[string]float64)
+		for _, fit := range candidate.themeFits {
+			cluster := fit.Cluster
+			memberCount := max(1, cluster.MemberCount)
+			commonDays, qualifiedEdges := todayThemeCommonDays(
+				candidate.Code, cluster, sealDates, dayMembership,
+			)
+			historyBoost := float64(commonDays) / (float64(commonDays) + TodayCommonDayDecay)
+			contribution := fit.Fit * (TodayMembershipBase + TodayMembershipHistoryBoost*historyBoost)
+			quota := 1 - math.Pow(1-contribution, 1/float64(memberCount))
+			candidate.ThemeEvidence = append(candidate.ThemeEvidence, TodayThemeEvidence{
+				Code: cluster.Code, Name: cluster.Name, Strength: fit.Fit,
+				ExpectedSealCount: cluster.ExpectedSealCount,
+				ExpectedAvailable: cluster.ConcentrationAvailable,
+				CommonDays:        commonDays, QualifiedEdges: qualifiedEdges,
+				Contribution: contribution,
+			})
+			for _, member := range cluster.MemberCodes {
+				if existing, exists := memberQuota[member]; !exists || quota > existing {
+					memberQuota[member] = quota
+				}
+			}
+			candidate.MainlineScore = math.Max(candidate.MainlineScore, contribution)
+			candidate.MainlineFit = math.Max(candidate.MainlineFit, contribution)
+			candidate.HistoryScore = math.Max(candidate.HistoryScore, historyBoost)
+		}
+		combined := 1.0
+		for _, quota := range memberQuota {
+			combined *= 1 - quota
+		}
+		discount := 1.0
+		if _, broken := brokenCodes[candidate.Code]; broken {
+			discount = TodayBrokenCandidateDiscount
+			candidate.BrokenDiscount = 1 - discount
+		}
+		candidate.Score = clamp01((100*(1-combined)*discount)/100) * 100
+		candidate.LiveAvailable = populateLiveCandidate(candidate, live)
+		candidate.DarkMoney = nil
+		candidate.DarkMoneyPct = nil
+		candidate.darkMoneyAvailable = false
+		candidate.RiskFlags = []string{}
+		if live != nil && !candidate.LiveAvailable {
 			candidate.RiskFlags = append(candidate.RiskFlags, "未取得盘中行情")
 		}
-	}
-	for index := range candidates {
-		candidate := &candidates[index]
-		candidate.LiveScore = liveCandidateScore(candidate, history)
 		risk := candidateRiskScore(candidate)
 		candidate.RiskScore = risk.score
 		candidate.RiskPenalty = (1 - risk.score) * 100
 		candidate.RiskFlags = append(candidate.RiskFlags, risk.flags...)
-		candidate.Score = blendedCandidateScore(
-			candidate.LiveScore, candidate.MainlineScore,
-			candidate.HistoryScore, candidate.Coverage,
-			candidate.RiskScore, liveMode,
-		)
+		kept = append(kept, *candidate)
 	}
-	sort.SliceStable(candidates, func(left, right int) bool {
-		if candidates[left].Score != candidates[right].Score {
-			return candidates[left].Score > candidates[right].Score
+	sort.SliceStable(kept, func(left, right int) bool {
+		if kept[left].Score != kept[right].Score {
+			return kept[left].Score > kept[right].Score
 		}
-		if candidates[left].MainlineScore != candidates[right].MainlineScore {
-			return candidates[left].MainlineScore > candidates[right].MainlineScore
+		if kept[left].MainlineScore != kept[right].MainlineScore {
+			return kept[left].MainlineScore > kept[right].MainlineScore
 		}
-		if candidates[left].HistoryScore != candidates[right].HistoryScore {
-			return candidates[left].HistoryScore > candidates[right].HistoryScore
-		}
-		return candidates[left].Code < candidates[right].Code
+		return kept[left].Code < kept[right].Code
 	})
-	return candidates
-}
-
-func blendedCandidateScore(
-	liveScore, mainlineScore, historyScore, coverage, riskScore float64,
-	liveMode bool,
-) float64 {
-	score := 0.0
-	if liveMode {
-		score = 100 * (TodayCandidateWeightLive*liveScore +
-			TodayCandidateWeightMainline*mainlineScore +
-			TodayCandidateWeightHistory*historyScore +
-			TodayCandidateWeightCoverage*math.Sqrt(clamp01(coverage)))
-	} else {
-		activeWeight := TodayCandidateWeightMainline + TodayCandidateWeightHistory + TodayCandidateWeightCoverage
-		score = 100 * (TodayCandidateWeightMainline*mainlineScore +
-			TodayCandidateWeightHistory*historyScore +
-			TodayCandidateWeightCoverage*math.Sqrt(clamp01(coverage))) / activeWeight
-	}
-	score *= 1 - TodayCandidateMaxRiskDiscount*(1-riskScore)
-	return clamp01(score/100) * 100
-}
-
-// BlendedCandidateScoreUpperBound assumes perfect live confirmation and no
-// risk discount. It can only overestimate the eventual live ranking score.
-func BlendedCandidateScoreUpperBound(candidate TodayCandidate) float64 {
-	return blendedCandidateScore(1, candidate.MainlineScore, candidate.HistoryScore,
-		candidate.Coverage, 1, true)
-}
-
-// TodayCandidateDarkMoneyGlobalUpperBound is the largest score increase the
-// dark-money component can add to any candidate. The live confirmation is
-// renormalised over its available components, so the marginal contribution is
-// not simply 30% x 15%: start and room are always active, making the minimum
-// active weight 0.50 before dark money is added.
-func TodayCandidateDarkMoneyGlobalUpperBound() float64 {
-	active := TodayLiveWeightStart + TodayLiveWeightRoom + TodayLiveWeightDark
-	return 100 * TodayCandidateWeightLive * TodayLiveWeightDark / active
-}
-
-// TodayCandidateDarkMoneyUpperBound returns the largest score increase dark
-// money can add to one already-scored candidate. It uses the candidate's own
-// live score and available components, so it is tighter than the global bound
-// while remaining a strict upper bound.
-func TodayCandidateDarkMoneyUpperBound(candidate TodayCandidate) float64 {
-	if !candidate.LiveAvailable || candidate.ChangePercent == nil ||
-		candidate.TurnoverRate == nil || candidate.DistanceToLimit == nil ||
-		candidate.TurnoverAmount == nil || *candidate.TurnoverAmount <= 0 {
-		return 0
-	}
-	active := TodayLiveWeightStart + TodayLiveWeightRoom
-	if candidate.TurnoverPercentile != nil {
-		active += TodayLiveWeightTurnover
-	}
-	if candidate.VolumeRatio != nil {
-		active += TodayLiveWeightVolume
-	}
-	if candidate.MainFlowPercentile != nil {
-		active += TodayLiveWeightFlow
-	}
-	base := clamp01(candidate.LiveScore)
-	if candidate.TouchedLimit {
-		// liveCandidateScore applies the failed-board penalty after
-		// normalisation, so the raw score can be up to 0.20 higher.
-		base = math.Min(1, base+0.20)
-	}
-	increase := TodayLiveWeightDark * (1 - base) / (active + TodayLiveWeightDark)
-	return 100 * TodayCandidateWeightLive * increase
+	return kept
 }
 
 func buildMainlineCandidateGroups(
 	candidates []TodayCandidate,
 	mainline []ThemeCluster,
 	limit int,
-	liveMode bool,
 ) []TodayMainlineGroup {
 	if len(mainline) == 0 {
 		return []TodayMainlineGroup{}
@@ -902,12 +942,17 @@ func buildMainlineCandidateGroups(
 				continue
 			}
 			item := candidate
-			item.MainlineFit = fit.Fit
+			historyBoost := bestTodayHistoryBoost(candidate.ThemeEvidence, fit.Cluster.Code)
+			directionEvidence := fit.Fit * (TodayMembershipBase + TodayMembershipHistoryBoost*historyBoost)
+			item.MainlineFit = directionEvidence
+			item.MainlineScore = directionEvidence
+			item.HistoryScore = historyBoost
+			brokenDiscount := 1 - candidate.BrokenDiscount
+			if brokenDiscount <= 0 {
+				brokenDiscount = 1
+			}
+			item.Score = 100 * directionEvidence * brokenDiscount
 			item.MainlineRank = 0
-			item.Score = blendedCandidateScore(
-				item.LiveScore, fit.Fit, item.HistoryScore,
-				item.Coverage, item.RiskScore, liveMode,
-			)
 			items = append(items, item)
 		}
 		sort.SliceStable(items, func(left, right int) bool {
@@ -916,9 +961,6 @@ func buildMainlineCandidateGroups(
 			}
 			if items[left].MainlineFit != items[right].MainlineFit {
 				return items[left].MainlineFit > items[right].MainlineFit
-			}
-			if items[left].HistoryScore != items[right].HistoryScore {
-				return items[left].HistoryScore > items[right].HistoryScore
 			}
 			return items[left].Code < items[right].Code
 		})
@@ -931,6 +973,16 @@ func buildMainlineCandidateGroups(
 		groups = append(groups, TodayMainlineGroup{Theme: cluster, Candidates: items})
 	}
 	return groups
+}
+
+func bestTodayHistoryBoost(evidence []TodayThemeEvidence, themeCode string) float64 {
+	for _, item := range evidence {
+		if item.Code == themeCode {
+			days := float64(item.CommonDays)
+			return days / (days + TodayCommonDayDecay)
+		}
+	}
+	return 0
 }
 
 func buildMainlineIntersections(mainline []ThemeCluster) []TodayMainlineIntersection {
@@ -982,30 +1034,6 @@ func buildMainlineIntersections(mainline []ThemeCluster) []TodayMainlineIntersec
 	return result
 }
 
-func selfPercentile(values []float64, value float64) (float64, bool) {
-	if len(values) < TodayLiveHistoryMinimumSamples {
-		return 0, false
-	}
-	sorted := append([]float64(nil), values...)
-	sort.Float64s(sorted)
-	less := sort.SearchFloat64s(sorted, value)
-	equal := 0
-	for index := less; index < len(sorted) && sorted[index] == value; index++ {
-		equal++
-	}
-	return (float64(less) + 0.5*float64(equal)) / float64(len(sorted)), true
-}
-
-func shrinkSparsePercentile(quality float64, samples int) float64 {
-	if samples <= 0 {
-		return 0.5
-	}
-	// A 20-day window is the target. With fewer observations, shrink toward
-	// neutral instead of letting a 5-day outlier act like a full window.
-	confidence := float64(samples) / float64(samples+5)
-	return 0.5 + (clamp01(quality)-0.5)*confidence
-}
-
 func populateLiveCandidate(candidate *TodayCandidate, quotes map[string]LiveQuote) bool {
 	if quotes == nil {
 		return false
@@ -1042,70 +1070,6 @@ func populateLiveCandidate(candidate *TodayCandidate, quotes map[string]LiveQuot
 	turnoverAmount := float64(quote.Turnover)
 	candidate.TurnoverAmount = &turnoverAmount
 	return true
-}
-
-func liveCandidateScore(candidate *TodayCandidate, histories map[string]CandidateHistoryMetrics) float64 {
-	if !candidate.LiveAvailable || candidate.ChangePercent == nil ||
-		candidate.TurnoverRate == nil || candidate.DistanceToLimit == nil {
-		return 0
-	}
-	change := *candidate.ChangePercent / 100
-	limitRatio := candidate.LimitRatio / 100
-	distance := *candidate.DistanceToLimit / 100
-	progress := clamp01(change / limitRatio)
-	startQuality := clamp01((progress - 0.08) / 0.30)
-	// Square-root compression keeps the room component useful across the
-	// whole distance range instead of saturating at half the limit and then
-	// rewarding a late chase.
-	roomQuality := clamp01(math.Sqrt(clamp01(distance / limitRatio)))
-	weightedScore := TodayLiveWeightStart*startQuality +
-		TodayLiveWeightRoom*roomQuality
-	activeWeight := TodayLiveWeightStart + TodayLiveWeightRoom
-	history := histories[candidate.Code]
-	candidate.TurnoverHistoryDays = len(history.TurnoverRates)
-	candidate.MainFlowHistoryDays = len(history.MainFlowPcts)
-	candidate.DarkFlowHistoryDays = len(history.DarkFlowPcts)
-	if quality, available := selfPercentile(history.TurnoverRates, *candidate.TurnoverRate); available {
-		percentile := quality * 100
-		candidate.TurnoverPercentile = &percentile
-		quality = shrinkSparsePercentile(quality, len(history.TurnoverRates))
-		weightedScore += TodayLiveWeightTurnover * quality
-		activeWeight += TodayLiveWeightTurnover
-	}
-	if candidate.VolumeRatio != nil {
-		// The supplier's volume ratio is already self-normalised: current
-		// cumulative volume divided by this stock's own recent same-time
-		// average. Eastmoney f10 and THS field 1771976 share that scale, so
-		// use it directly instead of comparing stocks to each other.
-		volumeQuality := clamp01(*candidate.VolumeRatio / 2)
-		weightedScore += TodayLiveWeightVolume * volumeQuality
-		activeWeight += TodayLiveWeightVolume
-	}
-	if candidate.MainNetInflowPct != nil {
-		if quality, available := selfPercentile(history.MainFlowPcts, *candidate.MainNetInflowPct); available {
-			percentile := quality * 100
-			candidate.MainFlowPercentile = &percentile
-			quality = shrinkSparsePercentile(quality, len(history.MainFlowPcts))
-			weightedScore += TodayLiveWeightFlow * quality
-			activeWeight += TodayLiveWeightFlow
-		}
-	}
-	if candidate.darkMoneyAvailable && candidate.DarkMoneyPct != nil {
-		if quality, available := selfPercentile(history.DarkFlowPcts, *candidate.DarkMoneyPct); available {
-			percentile := quality * 100
-			candidate.DarkFlowPercentile = &percentile
-			quality = shrinkSparsePercentile(quality, len(history.DarkFlowPcts))
-			weightedScore += TodayLiveWeightDark * quality
-			activeWeight += TodayLiveWeightDark
-		}
-	}
-	score := weightedScore / activeWeight
-	if candidate.TouchedLimit {
-		// A stock that has already touched the limit but is not sealed is a
-		// failed-board observation, not a stronger buy confirmation.
-		score = math.Max(0, score-0.20)
-	}
-	return clamp01(score)
 }
 
 type candidateRisk struct {
@@ -1171,18 +1135,6 @@ func candidateRiskScore(candidate *TodayCandidate) candidateRisk {
 		candidate.DarkMoneyPct != nil && *candidate.DarkMoneyPct >= 0 {
 		score -= 0.05
 		flags = append(flags, "暗盘资金处于自身历史后10%")
-	}
-	if candidate.LiveAvailable {
-		if candidate.TurnoverHistoryDays < TodayLiveHistoryMinimumSamples {
-			flags = append(flags, "换手历史样本不足")
-		}
-		if candidate.MainNetInflowPct != nil &&
-			candidate.MainFlowHistoryDays < TodayLiveHistoryMinimumSamples {
-			flags = append(flags, "资金历史样本不足")
-		}
-		if candidate.darkMoneyAvailable && candidate.DarkFlowHistoryDays < TodayLiveHistoryMinimumSamples {
-			flags = append(flags, "暗盘资金历史样本不足")
-		}
 	}
 	if candidate.TurnoverAmount != nil && *candidate.TurnoverAmount < 20_000_000 {
 		score -= 0.10

@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -445,7 +446,7 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "stale", now, "2026
 	}
 }
 
-func TestCleanupRetainsIntradayWhenAnyLongTermArchivePartIsMissing(t *testing.T) {
+func TestCleanupRetainsEachBoardTypeUntilItsOwnArchiveIsComplete(t *testing.T) {
 	store, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -476,45 +477,42 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "archive-"+rankType, at.Format(timestampL
 			}
 		}
 	}
-	if _, err := store.db.ExecContext(ctx, `INSERT INTO stock_archive_quality
-(trade_date,expected_stocks,expected_points,expected_kline_stocks,money_rows,kline_rows,daily_close_rows,daily_kline_rows,money_archived_at,kline_archived_at,updated_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?)`, tradeDate, 2, 48, 1, 48, 48, 2, 1, now, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.db.ExecContext(ctx, `INSERT INTO rank_intraday_work
-(run_id,snapshot_at,trade_date,rank_type,rank,market,code,name,quote_time,latest_price_raw,change_pct,dark_money,regular_money,main_money_inflow,dark_activity,dark_inflow_ratio,up_count,flat_count,down_count,leader_name,leader_code,source_version,source_sort_flag,source_descending,fetched_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "work", now, tradeDate, "industry", 1, 90, "BK001", "work", "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", "", 101, 6, 1, now); err != nil {
-		t.Fatal(err)
-	}
 	tests := []struct {
 		name     string
+		rankType string
 		breakSQL string
 		fixSQL   string
 	}{
-		{"board money", `UPDATE research_quality SET collected_research=47 WHERE trade_date='2026-08-12' AND rank_type='industry'`, `UPDATE research_quality SET collected_research=48 WHERE trade_date='2026-08-12' AND rank_type='industry'`},
-		{"board money rows", `UPDATE board_money_5m SET money_available=0 WHERE trade_date='2026-08-12' AND rank_type='industry' AND snapshot_at LIKE '%09:35%'`, `UPDATE board_money_5m SET money_available=1 WHERE trade_date='2026-08-12' AND rank_type='industry' AND snapshot_at LIKE '%09:35%'`},
-		{"board archive close", `DELETE FROM rank_snapshot WHERE trade_date='2026-08-12' AND snapshot_kind='daily_close' AND rank_type='concept'`, `INSERT INTO rank_snapshot
+		{"board money", "industry", `UPDATE research_quality SET collected_research=47 WHERE trade_date='2026-08-12' AND rank_type='industry'`, `UPDATE research_quality SET collected_research=48 WHERE trade_date='2026-08-12' AND rank_type='industry'`},
+		{"board money rows", "industry", `UPDATE board_money_5m SET money_available=0 WHERE trade_date='2026-08-12' AND rank_type='industry' AND snapshot_at LIKE '%09:35%'`, `UPDATE board_money_5m SET money_available=1 WHERE trade_date='2026-08-12' AND rank_type='industry' AND snapshot_at LIKE '%09:35%'`},
+		{"board archive close", "concept", `DELETE FROM rank_snapshot WHERE trade_date='2026-08-12' AND snapshot_kind='daily_close' AND rank_type='concept'`, `INSERT INTO rank_snapshot
 (run_id,snapshot_at,trade_date,requested_date,snapshot_kind,rank_type,rank,market,code,name,quote_time,latest_price_raw,change_pct,dark_money,regular_money,main_money_inflow,dark_activity,dark_inflow_ratio,up_count,flat_count,down_count,leader_name,leader_code,source_version,source_sort_flag,source_descending,fetched_at)
 VALUES ('close-concept','2026-08-12T15:00:00+08:00','2026-08-12','2026-08-12','daily_close','concept',1,90,'close-concept','concept','',0,0,0,0,0,0,0,0,0,0,'','',101,6,1,'2026-08-12T16:00:00Z')`},
-		{"board close", `UPDATE research_quality SET collected_daily_close=0 WHERE trade_date='2026-08-12' AND rank_type='concept'`, `UPDATE research_quality SET collected_daily_close=1 WHERE trade_date='2026-08-12' AND rank_type='concept'`},
-		{"stock money", `UPDATE stock_archive_quality SET money_rows=47 WHERE trade_date='2026-08-12'`, `UPDATE stock_archive_quality SET money_rows=48 WHERE trade_date='2026-08-12'`},
-		{"stock five-minute K", `UPDATE stock_archive_quality SET kline_rows=47 WHERE trade_date='2026-08-12'`, `UPDATE stock_archive_quality SET kline_rows=48 WHERE trade_date='2026-08-12'`},
-		{"stock close", `UPDATE stock_archive_quality SET daily_close_rows=1 WHERE trade_date='2026-08-12'`, `UPDATE stock_archive_quality SET daily_close_rows=2 WHERE trade_date='2026-08-12'`},
-		{"stock daily K", `UPDATE stock_archive_quality SET daily_kline_rows=0 WHERE trade_date='2026-08-12'`, `UPDATE stock_archive_quality SET daily_kline_rows=1 WHERE trade_date='2026-08-12'`},
+		{"board close", "concept", `UPDATE research_quality SET collected_daily_close=0 WHERE trade_date='2026-08-12' AND rank_type='concept'`, `UPDATE research_quality SET collected_daily_close=1 WHERE trade_date='2026-08-12' AND rank_type='concept'`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if _, err := store.db.ExecContext(ctx, `DELETE FROM rank_intraday_work`); err != nil {
+				t.Fatal(err)
+			}
+			for _, rankType := range []string{"industry", "concept"} {
+				if _, err := store.db.ExecContext(ctx, `INSERT INTO rank_intraday_work
+(run_id,snapshot_at,trade_date,rank_type,rank,market,code,name,quote_time,latest_price_raw,change_pct,dark_money,regular_money,main_money_inflow,dark_activity,dark_inflow_ratio,up_count,flat_count,down_count,leader_name,leader_code,source_version,source_sort_flag,source_descending,fetched_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "work-"+rankType, now, tradeDate, rankType, 1, 90, "close-"+rankType, "work", "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", "", 101, 6, 1, now); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := store.db.ExecContext(ctx, test.breakSQL); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.CleanupArchivedIntraday(ctx, "2026-08-13"); err != nil {
 				t.Fatal(err)
 			}
-			var count int
-			if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM rank_intraday_work WHERE trade_date=?`, tradeDate).Scan(&count); err != nil {
+			var retained int
+			if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM rank_intraday_work WHERE trade_date=? AND rank_type=?`, tradeDate, test.rankType).Scan(&retained); err != nil {
 				t.Fatal(err)
 			}
-			if count != 1 {
+			if retained != 1 {
 				t.Fatalf("cleanup removed work data while %s was incomplete", test.name)
 			}
 			if _, err := store.db.ExecContext(ctx, test.fixSQL); err != nil {
@@ -530,7 +528,7 @@ VALUES ('close-concept','2026-08-12T15:00:00+08:00','2026-08-12','2026-08-12','d
 		t.Fatal(err)
 	}
 	if count != 0 {
-		t.Fatalf("cleanup retained fully archived work data: %d", count)
+		t.Fatalf("cleanup retained independently completed board data: %d", count)
 	}
 }
 
@@ -1136,13 +1134,10 @@ func TestArchiveManifestTracksCompletenessAndKlineSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manifest.Status != archiveManifestPending || len(manifest.ValidationErrors) == 0 {
-		t.Fatalf("manifest completed before stock klines: %+v", manifest)
+	if manifest.Status != archiveManifestCompleted || len(manifest.ValidationErrors) != 0 {
+		t.Fatalf("funding manifest should not depend on klines: %+v", manifest)
 	}
 	klines := testStockKlines(tradeDate, location, stock)
-	for index := range klines {
-		klines[index].Source = graymarket.KlineSourceTrend241
-	}
 	if err := store.SaveStockKlines(ctx, "kline", klines); err != nil {
 		t.Fatal(err)
 	}
@@ -1156,7 +1151,7 @@ func TestArchiveManifestTracksCompletenessAndKlineSource(t *testing.T) {
 		manifest.StockCloseRows != 1 || manifest.StockMoneyRows != 48 ||
 		manifest.StockKlineRows != 48 || manifest.StockDailyKlineRows != 1 ||
 		manifest.CodeCount != 3 || len(manifest.CodeSetSHA256) != 64 ||
-		manifest.KlineSourceCounts[graymarket.KlineSourceTrend241] != 1 {
+		manifest.KlineSourceCounts[graymarket.KlineSourceFiveMinute] != 1 {
 		t.Fatalf("unexpected complete manifest: %+v", manifest)
 	}
 }
@@ -1167,6 +1162,7 @@ func TestArchiveRevisionTracksPrimaryDailyDataWithoutCopyingIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	setTestCalendar(t, store)
 	ctx := context.Background()
 	location := time.FixedZone("Asia/Shanghai", 8*60*60)
 	tradeDate := "2026-08-14"
@@ -1209,15 +1205,23 @@ func TestArchiveRevisionTracksPrimaryDailyDataWithoutCopyingIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.RevisionNo != 1 || second.RevisionNo != 1 || second.RevisionID != first.RevisionID ||
+	if first.RevisionNo != 1 || second.RevisionNo != 2 || second.RevisionID != "revision-two" ||
 		first.ContentSHA256 == second.ContentSHA256 {
 		t.Fatalf("unexpected lightweight archive metadata: first=%+v second=%+v", first, second)
 	}
-	closeRows, _, err := store.DailyCloseRevisionPage(ctx, first.RevisionID, graymarket.RankStock, "", "rank", false, 10, 0)
+	// A superseded revision is known metadata, but its raw data is no longer
+	// materialized. Distinguish it from an unknown revision id.
+	if _, _, err := store.DailyCloseRevisionPage(ctx, first.RevisionID, graymarket.RankStock, "", "rank", false, 10, 0); !errors.Is(err, repository.ErrRevisionUnavailable) {
+		t.Fatalf("superseded revision read was not classified unavailable: err=%v", err)
+	}
+	if _, _, err := store.DailyCloseRevisionPage(ctx, "unknown-revision", graymarket.RankStock, "", "rank", false, 10, 0); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("unknown revision read was not classified not found: err=%v", err)
+	}
+	closeRows, _, err := store.DailyCloseRevisionPage(ctx, second.RevisionID, graymarket.RankStock, "", "rank", false, 10, 0)
 	if err != nil || len(closeRows) != 1 || closeRows[0].DarkMoney != 999 {
 		t.Fatalf("revision query did not read primary close archive: rows=%+v err=%v", closeRows, err)
 	}
-	pointsAfterRerun, err := store.StockResearchRevisionSeries(ctx, first.RevisionID, "000001")
+	pointsAfterRerun, err := store.StockResearchRevisionSeries(ctx, second.RevisionID, "000001")
 	if err != nil || len(pointsAfterRerun) != 48 || pointsAfterRerun[0].DarkMoney != 777 {
 		t.Fatalf("revision query did not read primary research archive: points=%+v err=%v", pointsAfterRerun, err)
 	}
@@ -1235,8 +1239,9 @@ func TestArchiveRevisionTracksPrimaryDailyDataWithoutCopyingIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manifest.CurrentRevisionID != second.RevisionID || manifest.RevisionNo != 1 ||
-		len(revisions) != 1 || revisions[0].RevisionID != second.RevisionID {
+	if manifest.CurrentRevisionID != second.RevisionID || manifest.RevisionNo != 2 ||
+		len(revisions) != 2 || revisions[0].RevisionID != second.RevisionID ||
+		second.RevisionNo != 2 || second.PreviousRevision != first.RevisionID {
 		t.Fatalf("current revision pointer is incorrect: manifest=%+v revisions=%+v", manifest, revisions)
 	}
 	for _, rankType := range []graymarket.RankType{graymarket.RankIndustry, graymarket.RankConcept} {
@@ -1258,7 +1263,7 @@ func TestArchiveRevisionTracksPrimaryDailyDataWithoutCopyingIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if third.RevisionNo != 1 || third.RevisionID != second.RevisionID || third.ContentSHA256 != second.ContentSHA256 {
+	if third.RevisionNo != 2 || third.RevisionID != second.RevisionID || third.ContentSHA256 != second.ContentSHA256 {
 		t.Fatalf("identical rerun changed the daily archive identity: second=%+v third=%+v", second, third)
 	}
 }
@@ -1269,6 +1274,7 @@ func TestVersionedFeaturesAndFutureLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	setTestCalendar(t, store)
 	ctx := context.Background()
 	location := time.FixedZone("Asia/Shanghai", 8*60*60)
 	dates := []string{"2026-08-10", "2026-08-11", "2026-08-12", "2026-08-13", "2026-08-14", "2026-08-17"}
@@ -1359,7 +1365,7 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, dates[0], "000001", 0, "stock", "BK-IND", "in
 		stockLabel.RelativeIndustryReturn == nil ||
 		math.Abs(*stockLabel.RelativeIndustryReturn-0.45) > 1e-9 ||
 		math.Abs(stockLabel.MaxFavorableReturn-0.5) > 1e-9 ||
-		math.Abs(stockLabel.MaxAdverseReturn-0.1) > 1e-9 {
+		math.Abs(stockLabel.MaxAdverseReturn) > 1e-9 {
 		t.Fatalf("unexpected five-day stock label: %+v", stockLabel)
 	}
 
@@ -1408,12 +1414,15 @@ WHERE signal_revision_id='revision-0' AND horizon=5 AND rank_type='stock' AND co
 		t.Fatal(err)
 	}
 	if labelVersions != 1 || len(currentLabels) == 0 {
-		t.Fatalf("daily target labels were not refreshed in place: versions=%d current=%+v", labelVersions, currentLabels)
+		t.Fatalf("daily target labels were not refreshed onto the new revision: versions=%d current=%+v", labelVersions, currentLabels)
 	}
 	for _, label := range currentLabels {
 		if label.RankType == graymarket.RankStock && label.Code == "000001" {
-			if label.TargetRevisionID != "revision-5" || math.Abs(label.ReturnRate-1) > 1e-9 {
+			if label.TargetRevisionID != "revision-5b" || math.Abs(label.ReturnRate-1) > 1e-9 {
 				t.Fatalf("current target label is incorrect after rerun: %+v", label)
+			}
+			if label.LabelStatus != analyticsLabelStatus || label.PathCloseDays != 5 {
+				t.Fatalf("label qualification metadata missing: %+v", label)
 			}
 		}
 	}

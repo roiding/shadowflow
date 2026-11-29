@@ -256,3 +256,15 @@ func TestLoadRejectsInvalidRequestTimeout(t *testing.T) {
 		t.Fatal("expected excessive request timeout to be rejected")
 	}
 }
+
+func TestLoadBarkURLValidation(t *testing.T) {
+	t.Setenv("SHADOWFLOW_BARK_URL", " https://api.day.app/key ")
+	cfg, err := Load()
+	if err != nil || cfg.BarkURL != "https://api.day.app/key" {
+		t.Fatalf("Bark URL = %q, error = %v", cfg.BarkURL, err)
+	}
+	t.Setenv("SHADOWFLOW_BARK_URL", "api.day.app/key")
+	if _, err := Load(); err == nil {
+		t.Fatal("non-HTTP Bark URL was accepted")
+	}
+}

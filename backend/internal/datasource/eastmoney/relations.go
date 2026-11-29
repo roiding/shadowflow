@@ -330,6 +330,8 @@ func (c *Client) FetchBoardConstituents(ctx context.Context, board graymarket.Bo
 		}
 		if page == 1 {
 			expectedTotal = payload.Data.Total
+		} else if payload.Data.Total != expectedTotal {
+			return nil, fmt.Errorf("constituent total for %s changed on page %d: expected %d, got %d", board.Code, page, expectedTotal, payload.Data.Total)
 		}
 		fetchedAt := time.Now().UTC()
 		for _, row := range rows {
@@ -373,8 +375,8 @@ func (c *Client) FetchBoardConstituents(ctx context.Context, board graymarket.Bo
 	// Eastmoney's declared total counts repeated rows (observed on real
 	// boards, see TestFetchBoardConstituentsDeduplicatesRepeatedRows), so a
 	// deduplicated count may legitimately fall short of the total.
-	if rawRows < expectedTotal {
-		return nil, fmt.Errorf("incomplete constituent list for %s: expected at least %d source rows, got %d (%d unique)",
+	if rawRows != expectedTotal {
+		return nil, fmt.Errorf("incomplete constituent list for %s: expected %d source rows, got %d (%d unique)",
 			board.Code, expectedTotal, rawRows, len(result))
 	}
 	return result, nil

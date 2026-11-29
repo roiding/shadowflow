@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -48,13 +50,13 @@ func TestTradingDayContainsExactly240MinuteJobs(t *testing.T) {
 func TestScheduledJobBoundaries(t *testing.T) {
 	location := time.FixedZone("Asia/Shanghai", 8*60*60)
 	tests := map[string]string{
-		"06:59": "", "07:00": "relations", "07:01": "", "07:29": "", "07:30": "relations", "07:31": "",
-		"07:59": "", "08:00": "relations", "08:01": "", "08:50": "", "08:51": "",
+		"06:59": "", "07:00": "relations", "07:01": "", "07:29": "", "07:30": "", "07:31": "",
+		"07:59": "", "08:00": "", "08:01": "", "08:50": "", "08:51": "",
 		"08:59": "", "09:00": "cleanup", "09:01": "", "09:15": "", "09:16": "", "09:30": "",
 		"09:05": "maintenance",
 		"15:05": "", "15:30": "", "16:30": "end-of-day", "16:35": "end-of-day", "16:40": "end-of-day", "16:41": "",
-		"16:45": "ths-focus", "16:50": "ths-account-data", "17:00": "stock-kline", "17:10": "ths-account-data", "17:50": "ths-account-data",
-		"17:30": "stock-kline", "20:00": "stock-kline", "20:01": "",
+		"16:45": "ths-focus", "16:50": "ths-account-data", "17:00": "", "17:10": "ths-account-data", "17:50": "ths-account-data",
+		"17:30": "", "18:00": "", "20:00": "", "20:01": "", "20:30": "storage-archive",
 	}
 	for value, expected := range tests {
 		parsed, _ := time.ParseInLocation("15:04", value, location)
@@ -64,7 +66,7 @@ func TestScheduledJobBoundaries(t *testing.T) {
 	}
 }
 
-func TestRelationExecutionDeadlineUsesShanghaiMorningWindow(t *testing.T) {
+func TestRelationExecutionDeadlineUsesAllShanghaiClosedWindows(t *testing.T) {
 	location, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		t.Fatal(err)
@@ -74,8 +76,11 @@ func TestRelationExecutionDeadlineUsesShanghaiMorningWindow(t *testing.T) {
 		at       string
 		deadline string
 	}{
-		{"07:00", "07:45"}, {"08:00", "08:45"}, {"08:50", "09:15"},
-		{"09:14", "09:15"}, {"09:15", ""}, {"10:40", ""}, {"16:00", ""},
+		{"07:00", "07:45"}, {"08:00", "08:45"}, {"08:50", "09:30"},
+		{"09:14", "09:30"}, {"09:29", "09:30"}, {"09:30", ""}, {"10:40", ""},
+		{"11:29", ""}, {"11:30", "12:15"}, {"12:35", "13:00"}, {"12:59", "13:00"},
+		{"13:00", ""}, {"14:59", ""}, {"15:00", "15:45"}, {"16:00", "16:45"},
+		{"23:50", "00:00"},
 	} {
 		t.Run(tc.at, func(t *testing.T) {
 			at, err := time.ParseInLocation("2006-01-02 15:04", "2026-09-07 "+tc.at, location)
@@ -98,7 +103,7 @@ func TestRelationExecutionDeadlineUsesShanghaiMorningWindow(t *testing.T) {
 	}
 }
 
-func TestDelayedRelationJobDoesNotRunAfterItsMorning(t *testing.T) {
+func TestDelayedRelationJobDoesNotRunOnAnotherObservationDate(t *testing.T) {
 	jobs := &recordingJobStore{finished: make(chan ScheduledJob, 1)}
 	collector := &schedulerCollector{}
 	s, err := New(collector, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Jobs: jobs})
@@ -111,11 +116,89 @@ func TestDelayedRelationJobDoesNotRunAfterItsMorning(t *testing.T) {
 	job.RetryAt = &staleTick
 	s.runJob(context.Background(), job, staleTick)
 	finished := <-jobs.finished
-	if finished.Status != JobSkipped || finished.LastErrorCode != "outside_relation_window" || finished.RetryAt != nil {
+	if finished.Status != JobSkipped || finished.LastErrorCode != "obsolete_relation_job" || finished.RetryAt != nil {
 		t.Fatalf("late queued sync was not closed: %+v", finished)
 	}
 	if len(collector.calls) != 0 {
 		t.Fatalf("late queued sync reached the collector: %v", collector.calls)
+	}
+}
+
+func TestRelationJobRejectsAStaleTradeDate(t *testing.T) {
+	jobs := &recordingJobStore{}
+	collector := &schedulerCollector{}
+	s, err := New(collector, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Jobs: jobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 9, 8, 8, 0, 0, 0, s.location)
+	job := newScheduledJob("relations", now, "2026-09-07")
+	job.AttemptCount = 1
+	err = s.executeJob(context.Background(), job, now)
+	if !errors.Is(err, errRelationDateClosed) {
+		t.Fatalf("stale live observation date was accepted: %v", err)
+	}
+	if len(collector.calls) != 0 {
+		t.Fatalf("stale relation job reached the live collector: %v", collector.calls)
+	}
+}
+
+func TestRelationJobCanContinueAfterMorningFailuresAtLunchAndNight(t *testing.T) {
+	jobs := &recordingJobStore{}
+	collector := &schedulerCollector{}
+	s, err := New(collector, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Jobs: jobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hour := range []int{8, 12, 18, 23} {
+		now := time.Date(2026, 9, 8, hour, 20, 0, 0, s.location)
+		job := newScheduledJob("relations", now, "2026-09-08")
+		job.AttemptCount = 5 // The former four-attempt morning cap is gone.
+		if err := s.executeJob(context.Background(), job, now); err != nil {
+			t.Fatalf("retry at %s was rejected: %v", now, err)
+		}
+	}
+	if len(collector.calls) != 4 {
+		t.Fatalf("closed-window retries did not reach the live collector: %v", collector.calls)
+	}
+}
+
+func TestLegacyRelationInvitationsDoNotCreateDuplicateScans(t *testing.T) {
+	jobs := &recordingJobStore{}
+	collector := &schedulerCollector{}
+	s, err := New(collector, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Jobs: jobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 9, 7, 8, 0, 0, 0, s.location)
+	job := newScheduledJob("relations", now, "2026-09-07")
+	job.JobKey = "2026-09-07T07:30:relations:2026-09-07"
+	err = s.executeJob(context.Background(), job, now)
+	if !errors.Is(err, errLegacyRelationJob) {
+		t.Fatalf("legacy relation invitation was not retired: %v", err)
+	}
+	if len(collector.calls) != 0 {
+		t.Fatalf("over-budget relation attempt reached the collector: %v", collector.calls)
+	}
+}
+
+func TestRelationSuccessLookupFailureDoesNotSendARequest(t *testing.T) {
+	lookupErr := errors.New("relation sync database unavailable")
+	jobs := &recordingJobStore{}
+	collector := &prewarmRecordingCollector{relationsErr: lookupErr}
+	s, err := New(collector, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Jobs: jobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 9, 7, 8, 0, 0, 0, s.location)
+	job := newScheduledJob("relations", now, "2026-09-07")
+	job.AttemptCount = 1
+	err = s.executeJob(context.Background(), job, now)
+	if !errors.Is(err, lookupErr) {
+		t.Fatalf("success lookup failure did not fail closed: %v", err)
+	}
+	if len(collector.calls) != 0 {
+		t.Fatalf("ledger failure reached the upstream collector: %v", collector.calls)
 	}
 }
 
@@ -129,7 +212,7 @@ func (s *replayRecordingJobStore) EnsureScheduledJob(_ context.Context, job Sche
 	return nil
 }
 
-func TestReplayableRelationJobsUseEarlyMorningSchedule(t *testing.T) {
+func TestReplayableRelationsUseOnePersistentDailyJob(t *testing.T) {
 	calendar, err := tradingcalendar.Load(filepath.Join(t.TempDir(), "missing.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +230,7 @@ func TestReplayableRelationJobsUseEarlyMorningSchedule(t *testing.T) {
 			clocks = append(clocks, job.PlannedAt.In(s.location).Format("15:04"))
 		}
 	}
-	if fmt.Sprint(clocks) != "[07:00 07:30 08:00]" {
+	if fmt.Sprint(clocks) != "[07:00]" {
 		t.Fatalf("restart replay used a different relation schedule: %v", clocks)
 	}
 }
@@ -344,7 +427,9 @@ func TestRecoveryTradeDateOnlyRunsOutsideTradingSession(t *testing.T) {
 }
 
 type recordingJobStore struct {
-	finished chan ScheduledJob
+	finished    chan ScheduledJob
+	attemptsSum int
+	attemptsErr error
 }
 
 func (s *recordingJobStore) EnsureScheduledJob(context.Context, ScheduledJob) error { return nil }
@@ -364,6 +449,9 @@ func (*recordingJobStore) DueScheduledJobs(context.Context, time.Time, int) ([]S
 	return nil, nil
 }
 func (*recordingJobStore) ExpireLeasedJobs(context.Context, time.Time) error { return nil }
+func (s *recordingJobStore) SumJobAttempts(context.Context, string, string) (int, error) {
+	return s.attemptsSum, s.attemptsErr
+}
 
 func TestNoopJobStoreClaimsIncrementAttempts(t *testing.T) {
 	now := time.Now()
@@ -373,7 +461,7 @@ func TestNoopJobStoreClaimsIncrementAttempts(t *testing.T) {
 	}
 }
 
-func TestStockKlineWaitsAndRetriesWhenEndOfDayArchiveIsMissing(t *testing.T) {
+func TestLegacyStockKlineJobsAreDisabled(t *testing.T) {
 	calendar, err := tradingcalendar.Load(filepath.Join(t.TempDir(), "missing.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -385,21 +473,8 @@ func TestStockKlineWaitsAndRetriesWhenEndOfDayArchiveIsMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := time.Date(2026, 8, 17, 16, 15, 5, 0, time.FixedZone("Asia/Shanghai", 8*60*60))
-	if !s.startJob(context.Background(), "stock-kline", current, "2026-08-17") {
-		t.Fatal("stock-kline job did not start")
-	}
-	select {
-	case job := <-jobs.finished:
-		if job.Status != JobFailed || job.LastErrorCode != "dependency_unavailable" || job.RetryAt == nil {
-			t.Fatalf("missing dependency must remain retryable: %+v", job)
-		}
-		fake.mu.Lock()
-		defer fake.mu.Unlock()
-		if len(fake.calls) != 0 {
-			t.Fatalf("stock kline collector ran without its dependency: %v", fake.calls)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("job was not finished")
+	if s.startJob(context.Background(), "stock-kline", current, "2026-08-17") {
+		t.Fatal("legacy daily stock-kline job should be disabled")
 	}
 }
 
@@ -409,6 +484,34 @@ func TestSchedulerErrorCodesAreStable(t *testing.T) {
 	}
 	if got := errorCode(fmt.Errorf("wrapped: %w", errDependencyUnavailable)); got != "dependency_unavailable" {
 		t.Fatalf("dependency error code = %q", got)
+	}
+}
+
+func TestBarkNotifiesOnlyAfterFinalFailure(t *testing.T) {
+	notifications := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		notifications <- string(body)
+		response.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	scheduler, err := New(&schedulerCollector{}, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Options{BarkURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler.notifyBark(context.Background(), ScheduledJob{
+		Kind: "end-of-day-stock", TradeDate: "2026-11-16",
+		AttemptCount: 5, LastError: "upstream unavailable",
+	})
+	select {
+	case body := <-notifications:
+		if !strings.Contains(body, "end-of-day-stock") || !strings.Contains(body, "upstream unavailable") {
+			t.Fatalf("notification lost job context: %s", body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Bark notification was not sent")
 	}
 }
 
@@ -467,6 +570,40 @@ func TestDisabledKindsSuppressJobs(t *testing.T) {
 	}
 	if !s.kindEnabled("end-of-day-concept") || s.kindEnabled("minute") {
 		t.Fatal("kind gate does not reflect the configured set")
+	}
+}
+
+func TestRelationsKeepOneDailyJobInsteadOfAMorningAttemptCap(t *testing.T) {
+	calendar, err := tradingcalendar.Load(filepath.Join(t.TempDir(), "missing.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := &replayRecordingJobStore{}
+	s, err := New(&schedulerCollector{}, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Jobs: jobs, ProxyPrewarmEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A late restart resumes the daily job; the old prewarm is expired.
+	now := time.Date(2026, 9, 7, 7, 56, 0, 0, s.location)
+	s.enqueueReplayableJobs(context.Background(), now)
+	relationInvitations, prewarmInvitations := 0, 0
+	for _, job := range jobs.jobs {
+		switch job.Kind {
+		case "relations":
+			relationInvitations++
+		case "proxy-prewarm-relations":
+			prewarmInvitations++
+		}
+	}
+	if relationInvitations != 1 || prewarmInvitations != 0 {
+		t.Fatalf("unexpected morning invitations: relations=%d prewarm=%d", relationInvitations, prewarmInvitations)
+	}
+	policy := policyFor("relations")
+	if policy.maxAttempts != 48 || policy.retryAfter != 30*time.Minute {
+		t.Fatalf("relations retry budget changed: max_attempts=%d", policy.maxAttempts)
+	}
+	if jobKey(now, "relations", "2026-09-07") != jobKey(now.Add(10*time.Hour), "relations", "2026-09-07") {
+		t.Fatal("late-day restart created a second independent relation job")
 	}
 }
 
@@ -548,10 +685,10 @@ func TestProxyPrewarmBoundaries(testingT *testing.T) {
 		"06:55": "proxy-prewarm-relations",
 		"06:56": "",
 		"07:24": "",
-		"07:25": "proxy-prewarm-relations",
+		"07:25": "",
 		"07:26": "",
 		"07:54": "",
-		"07:55": "proxy-prewarm-relations",
+		"07:55": "",
 		"07:56": "",
 		"09:25": "",
 		"09:26": "proxy-prewarm-boards",
@@ -563,15 +700,17 @@ func TestProxyPrewarmBoundaries(testingT *testing.T) {
 		"16:25": "proxy-prewarm-end-of-day",
 		"16:26": "",
 		"16:54": "",
-		"16:55": "proxy-prewarm-stock-kline",
+		"16:55": "",
 		"16:56": "",
 		"17:24": "",
-		"17:25": "proxy-prewarm-stock-kline",
+		"17:25": "",
 		"17:26": "",
 		"19:54": "",
-		"19:55": "proxy-prewarm-stock-kline",
+		"17:55": "proxy-prewarm-stock-kline",
+		"19:55": "",
 		"19:56": "",
 		"20:00": "",
+		"20:30": "",
 	}
 	for clockValue, expectedKind := range tests {
 		parsedTime, parseErr := time.ParseInLocation("15:04", clockValue, location)
@@ -601,8 +740,10 @@ func TestProxyPrewarmTradingDayFiltering(testingT *testing.T) {
 	sundayTime := time.Date(2026, 9, 6, 6, 55, 5, 0, scheduler.location)
 	scheduler.check(context.Background(), sundayTime)
 	scheduler.enqueueReplayableJobs(context.Background(), sundayTime)
-	if len(jobsStore.jobs) != 0 {
-		testingT.Fatalf("non-trading day scheduled prewarm jobs: %+v", jobsStore.jobs)
+	for _, job := range jobsStore.jobs {
+		if job.Kind != "proxy-prewarm-relations" {
+			testingT.Fatalf("non-trading day scheduled unrelated prewarm jobs: %+v", jobsStore.jobs)
+		}
 	}
 	mondayTime := time.Date(2026, 9, 7, 6, 55, 5, 0, scheduler.location)
 	scheduler.check(context.Background(), mondayTime)
@@ -809,13 +950,13 @@ func TestProxyPrewarmDisabledKinds(testingT *testing.T) {
 
 	schedulerWithDisabledKline, errKline := New(&prewarmRecordingCollector{}, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
 		ProxyPrewarmEnabled: true,
-		DisabledKinds:       map[string]struct{}{"stock-kline": {}},
+		DisabledKinds:       map[string]struct{}{"weekly-kline": {}},
 	})
 	if errKline != nil {
 		testingT.Fatal(errKline)
 	}
 	if schedulerWithDisabledKline.kindEnabled("proxy-prewarm-stock-kline") {
-		testingT.Fatal("stock-kline prewarm should be disabled when stock-kline business is disabled")
+		testingT.Fatal("stock-kline prewarm should be disabled when weekly-kline business is disabled")
 	}
 
 	schedulerWithDisabledEndOfDay, errEndOfDay := New(&prewarmRecordingCollector{}, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
@@ -869,7 +1010,7 @@ func TestProxyPrewarmDisabledKinds(testingT *testing.T) {
 	}
 }
 
-func TestProxyPrewarmFailureAndRelationsMorningCutoff(testingT *testing.T) {
+func TestProxyPrewarmFailureAndRelationsMarketOpeningCutoff(testingT *testing.T) {
 	calendar, loadErr := tradingcalendar.Load(filepath.Join(testingT.TempDir(), "missing.json"))
 	if loadErr != nil {
 		testingT.Fatal(loadErr)
@@ -903,23 +1044,23 @@ func TestProxyPrewarmFailureAndRelationsMorningCutoff(testingT *testing.T) {
 		testingT.Fatalf("canceled prewarm must have JobFailed status: %+v", finishedFailed)
 	}
 
-	lateMorningTime, parseLateErr := time.ParseInLocation("2006-01-02 15:04", "2026-09-07 09:16", scheduler.location)
+	lateMorningTime, parseLateErr := time.ParseInLocation("2006-01-02 15:04", "2026-09-07 09:32", scheduler.location)
 	if parseLateErr != nil {
 		testingT.Fatal(parseLateErr)
 	}
 	lateJob := ScheduledJob{Kind: "proxy-prewarm-relations", TradeDate: "2026-09-07", PlannedAt: lateMorningTime.Add(-2 * time.Minute)}
 	deadlineCutoff, errCutoff := scheduler.executionDeadline(lateJob, lateMorningTime.UTC())
 	if !errors.Is(errCutoff, errRelationWindowClosed) {
-		testingT.Fatalf("late relations prewarm allowed past 09:15: deadline=%v err=%v", deadlineCutoff, errCutoff)
+		testingT.Fatalf("relations prewarm ran during trading: deadline=%v err=%v", deadlineCutoff, errCutoff)
 	}
-	validMorningTime, parseValidErr := time.ParseInLocation("2006-01-02 15:04", "2026-09-07 09:10", scheduler.location)
+	validMorningTime, parseValidErr := time.ParseInLocation("2006-01-02 15:04", "2026-09-07 09:29", scheduler.location)
 	if parseValidErr != nil {
 		testingT.Fatal(parseValidErr)
 	}
 	morningJob := ScheduledJob{Kind: "proxy-prewarm-relations", TradeDate: "2026-09-07", PlannedAt: validMorningTime.Add(-2 * time.Minute)}
 	deadlineClamped, errClamped := scheduler.executionDeadline(morningJob, validMorningTime.UTC())
-	if errClamped != nil || deadlineClamped.In(scheduler.location).Format("15:04") != "09:15" {
-		testingT.Fatalf("relations prewarm deadline must be clamped to 09:15: got=%v err=%v", deadlineClamped, errClamped)
+	if errClamped != nil || deadlineClamped.In(scheduler.location).Format("15:04") != "09:30" {
+		testingT.Fatalf("relations prewarm deadline must be clamped to opening: got=%v err=%v", deadlineClamped, errClamped)
 	}
 }
 

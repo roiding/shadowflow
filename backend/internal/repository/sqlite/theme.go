@@ -27,9 +27,22 @@ func (store *Store) ReadThemeProfiles(
 	fromDate, asOf, scope string,
 	codes []string,
 ) ([]limitup.ThemeStockProfile, error) {
-	_, until, err := validateThemeWindow(fromDate, asOf, scope)
-	if err != nil {
+	if _, _, err := validateThemeWindow(fromDate, asOf, scope); err != nil {
 		return nil, err
+	}
+	return store.readThemeProfiles(ctx, fromDate, asOf, scope, codes)
+}
+
+// readThemeProfiles is the shared label-index query. An empty fromDate means
+// "from the first archived classification", which is the accumulated view.
+func (store *Store) readThemeProfiles(
+	ctx context.Context,
+	fromDate, asOf, scope string,
+	codes []string,
+) ([]limitup.ThemeStockProfile, error) {
+	until, untilErr := time.ParseInLocation("2006-01-02", asOf, limitup.Shanghai())
+	if untilErr != nil || asOf != until.Format("2006-01-02") || !limitup.ValidScope(scope) {
+		return nil, fmt.Errorf("%w: invalid theme window", limitup.ErrInvalid)
 	}
 	unique := make([]string, 0, len(codes))
 	seen := make(map[string]struct{}, len(codes))
@@ -44,7 +57,14 @@ func (store *Store) ReadThemeProfiles(
 		unique = append(unique, code)
 	}
 	recentFrom := until.AddDate(0, 0, -59).Format("2006-01-02")
-	args := []any{recentFrom, thsfocus.Source, scope, fromDate, asOf}
+	args := []any{recentFrom, thsfocus.Source, scope}
+	dateFilter := " AND trade_date<=?"
+	args = append(args, asOf)
+	if fromDate != "" {
+		dateFilter = " AND trade_date>=? AND trade_date<=?"
+		args[len(args)-1] = fromDate
+		args = append(args, asOf)
+	}
 	where := ""
 	if len(unique) > 0 {
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
@@ -56,7 +76,7 @@ func (store *Store) ReadThemeProfiles(
 	rows, err := store.reader.QueryContext(ctx, `SELECT stock_code,MAX(stock_name),tab_name,MAX(tab_name),
 COUNT(*),SUM(CASE WHEN trade_date>=? THEN 1 ELSE 0 END),MIN(trade_date),MAX(trade_date)
 FROM ths_theme_tab_stock
-WHERE source=? AND scope=? AND trade_date>=? AND trade_date<=? AND usable=1`+where+`
+WHERE source=? AND scope=? AND usable=1`+dateFilter+where+`
 GROUP BY stock_code,tab_name
 ORDER BY stock_code,tab_name,MAX(trade_date) DESC`, args...)
 	if err != nil {
@@ -96,7 +116,14 @@ ORDER BY stock_code,tab_name,MAX(trade_date) DESC`, args...)
 		return nil, err
 	}
 
-	labelArgs := []any{thsfocus.Source, scope, fromDate, asOf}
+	labelArgs := []any{thsfocus.Source, scope}
+	labelDateFilter := " AND trade_date<=?"
+	labelArgs = append(labelArgs, asOf)
+	if fromDate != "" {
+		labelDateFilter = " AND trade_date>=? AND trade_date<=?"
+		labelArgs[len(labelArgs)-1] = fromDate
+		labelArgs = append(labelArgs, asOf)
+	}
 	labelWhere := ""
 	if len(unique) > 0 {
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
@@ -107,7 +134,7 @@ ORDER BY stock_code,tab_name,MAX(trade_date) DESC`, args...)
 	}
 	labelRows, err := store.reader.QueryContext(ctx, `SELECT stock_code,COUNT(DISTINCT trade_date)
 FROM ths_theme_tab_stock
-WHERE source=? AND scope=? AND trade_date>=? AND trade_date<=? AND usable=1`+labelWhere+`
+WHERE source=? AND scope=? AND usable=1`+labelDateFilter+labelWhere+`
 GROUP BY stock_code`, labelArgs...)
 	if err != nil {
 		return nil, err
@@ -185,3 +212,98 @@ ORDER BY c.trade_date DESC,c.tab_name,p.stock_code`, thsfocus.Source, scope, cod
 }
 
 var _ limitup.ThemeReader = (*Store)(nil)
+
+// ReadAccumulatedThemeProfiles returns the accumulated THS limit-up chart
+// label index up to asOf without a lookback cap. The 365-day event window
+// must not silently remove labels that were first observed earlier; callers
+// receive the real observation window so they can present "labels observed
+// so far" instead of pretending this is a full-market membership list.
+func (store *Store) ReadAccumulatedThemeProfiles(
+	ctx context.Context,
+	asOf, scope string,
+	codes []string,
+) ([]limitup.ThemeStockProfile, limitup.ThemeCoverage, error) {
+	until, err := time.ParseInLocation("2006-01-02", asOf, limitup.Shanghai())
+	if err != nil || asOf != until.Format("2006-01-02") || !limitup.ValidScope(scope) {
+		return nil, limitup.ThemeCoverage{}, fmt.Errorf("%w: invalid accumulated theme window", limitup.ErrInvalid)
+	}
+	profiles, err := store.readThemeProfiles(ctx, "", asOf, scope, codes)
+	if err != nil {
+		return nil, limitup.ThemeCoverage{}, err
+	}
+	coverage := limitup.ThemeCoverage{AsOf: asOf}
+	var firstDate any
+	if err := store.reader.QueryRowContext(ctx,
+		`SELECT MIN(trade_date),COUNT(DISTINCT stock_code) FROM ths_theme_tab_stock
+		 WHERE source=? AND scope=? AND usable=1 AND trade_date<=?`,
+		thsfocus.Source, scope, asOf).Scan(&firstDate, &coverage.StockCount); err != nil {
+		return nil, limitup.ThemeCoverage{}, err
+	}
+	if date, ok := firstDate.(string); ok {
+		coverage.FirstDate = date
+	}
+	return profiles, coverage, nil
+}
+
+// ReadThemeDayMembership returns, per explicit theme, the stock codes that
+// the archive actually classified under that theme on each day. Co-seal
+// evidence must use the per-day record: today's accumulated index must never
+// be projected back onto history.
+func (store *Store) ReadThemeDayMembership(
+	ctx context.Context,
+	fromDate, asOf, scope string,
+	themeCodes []string,
+) (map[string]map[string][]string, error) {
+	if _, _, err := validateThemeWindow(fromDate, asOf, scope); err != nil {
+		return nil, err
+	}
+	result := make(map[string]map[string][]string, len(themeCodes))
+	unique := make([]string, 0, len(themeCodes))
+	seen := make(map[string]struct{}, len(themeCodes))
+	for _, theme := range themeCodes {
+		if theme == "" {
+			return nil, fmt.Errorf("%w: theme day membership requires explicit theme codes", limitup.ErrInvalid)
+		}
+		if _, duplicate := seen[theme]; duplicate {
+			continue
+		}
+		seen[theme] = struct{}{}
+		unique = append(unique, theme)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
+	query := `SELECT tab_name,trade_date,stock_code FROM ths_theme_tab_stock
+WHERE source=? AND scope=? AND usable=1 AND trade_date>=? AND trade_date<=?
+  AND tab_name IN (` + placeholders + `)
+ORDER BY tab_name,trade_date,stock_code`
+	args := []any{thsfocus.Source, scope, fromDate, asOf}
+	for _, theme := range unique {
+		args = append(args, theme)
+	}
+	rows, err := store.reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var theme, date, code string
+		if err := rows.Scan(&theme, &date, &code); err != nil {
+			return nil, err
+		}
+		if result[theme] == nil {
+			result[theme] = make(map[string][]string)
+		}
+		result[theme][date] = append(result[theme][date], code)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+var (
+	_ limitup.ThemeAccumulatedReader   = (*Store)(nil)
+	_ limitup.ThemeDayMembershipReader = (*Store)(nil)
+)
