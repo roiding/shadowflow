@@ -23,7 +23,7 @@ func TestRelationBaselineChangesAndAsOfReconstruction(t *testing.T) {
 
 	baseline := []graymarket.StockBoardRelation{
 		testRelation("000001", "平安银行", "BK001", "银行", graymarket.BoardIndustry, 1),
-		testRelation("000001", "平安银行", "BK101", "融资融券", graymarket.BoardConcept, 10),
+		testRelation("000001", "平安银行", "BK101", "金融科技", graymarket.BoardConcept, 10),
 		testRelation("000002", "万科A", "BK002", "房地产开发", graymarket.BoardIndustry, 2),
 	}
 	result := applyTestRelationRun(t, store, ctx, "run-1", day1, baseline)
@@ -49,7 +49,7 @@ func TestRelationBaselineChangesAndAsOfReconstruction(t *testing.T) {
 	changed := []graymarket.StockBoardRelation{
 		testRelation("000001", "平安银行股份", "BK001", "银行", graymarket.BoardIndustry, 1),
 		testRelation("000002", "万科A", "BK002", "房地产开发", graymarket.BoardIndustry, 2),
-		testRelation("000002", "万科A", "BK102", "深股通", graymarket.BoardConcept, 11),
+		testRelation("000002", "万科A", "BK102", "智慧城市", graymarket.BoardConcept, 11),
 	}
 	result = applyTestRelationRun(t, store, ctx, "run-3", day3, changed)
 	if result.AddedCount != 1 || result.RemovedCount != 1 || result.RelationCount != 3 {
@@ -92,13 +92,13 @@ func TestRelationHistoryTracksNewBoardsAndIndustryChanges(t *testing.T) {
 	day1, day2 := "2026-08-18", "2026-08-19"
 	baseline := []graymarket.StockBoardRelation{
 		testRelation("000001", "平安银行", "BK001", "银行", graymarket.BoardIndustry, 1),
-		testRelation("000001", "平安银行", "BK101", "融资融券", graymarket.BoardConcept, 1),
+		testRelation("000001", "平安银行", "BK101", "金融科技", graymarket.BoardConcept, 1),
 	}
 	applyTestRelationRun(t, store, ctx, "baseline-new-boards", day1, baseline)
 
 	changed := []graymarket.StockBoardRelation{
 		testRelation("000001", "平安银行", "BK003", "跨行业分类", graymarket.BoardIndustry, 1),
-		testRelation("000001", "平安银行", "BK101", "融资融券", graymarket.BoardConcept, 1),
+		testRelation("000001", "平安银行", "BK101", "金融科技", graymarket.BoardConcept, 1),
 		testRelation("000001", "平安银行", "BK103", "新增概念", graymarket.BoardConcept, 2),
 	}
 	result := applyTestRelationRun(t, store, ctx, "new-boards", day2, changed)
@@ -205,7 +205,7 @@ func TestRelationChangesOnBaselineDateAreReplayed(t *testing.T) {
 	tradeDate := "2026-08-14"
 	baseline := []graymarket.StockBoardRelation{testRelation("000001", "平安银行", "BK001", "银行", graymarket.BoardIndustry, 1)}
 	applyTestRelationRun(t, store, ctx, "initial", tradeDate, baseline)
-	changed := []graymarket.StockBoardRelation{testRelation("000001", "平安银行", "BK101", "融资融券", graymarket.BoardConcept, 1)}
+	changed := []graymarket.StockBoardRelation{testRelation("000001", "平安银行", "BK101", "金融科技", graymarket.BoardConcept, 1)}
 	applyTestRelationRun(t, store, ctx, "same-day-change", tradeDate, changed)
 
 	relations, err := store.StockBoardRelations(ctx, "000001", tradeDate)
@@ -305,7 +305,7 @@ func TestSameDayRelationRerunReplacesEarlierEvents(t *testing.T) {
 	ctx := context.Background()
 	day1, day2 := "2026-08-18", "2026-08-19"
 	first := testRelation("000001", "平安银行", "BK001", "银行", graymarket.BoardIndustry, 1)
-	second := testRelation("000001", "平安银行", "BK101", "融资融券", graymarket.BoardConcept, 1)
+	second := testRelation("000001", "平安银行", "BK101", "金融科技", graymarket.BoardConcept, 1)
 	applyTestRelationRun(t, store, ctx, "baseline-rerun", day1, []graymarket.StockBoardRelation{first})
 	applyTestRelationRun(t, store, ctx, "first-rerun", day2, []graymarket.StockBoardRelation{second})
 	result := applyTestRelationRun(t, store, ctx, "second-rerun", day2, []graymarket.StockBoardRelation{first})

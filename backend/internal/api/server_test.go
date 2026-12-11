@@ -59,7 +59,7 @@ func TestRelationAPIsReconstructAsOfDate(t *testing.T) {
 	relations := []graymarket.StockBoardRelation{
 		{StockCode: "000001", StockName: "平安银行", BoardCode: "BK001", BoardName: "银行", BoardType: graymarket.BoardIndustry,
 			SourceOrder: 1, RelationSource: graymarket.RelationSourceQuoteClist, RelationScope: graymarket.RelationScopeBoardConstituents, DetectedAt: startedAt, RawData: `{}`},
-		{StockCode: "000001", StockName: "平安银行", BoardCode: "BK101", BoardName: "融资融券", BoardType: graymarket.BoardConcept,
+		{StockCode: "000001", StockName: "平安银行", BoardCode: "BK101", BoardName: "数字经济", BoardType: graymarket.BoardConcept,
 			SourceOrder: 2, RelationSource: graymarket.RelationSourceQuoteClist, RelationScope: graymarket.RelationScopeBoardConstituents, DetectedAt: startedAt, RawData: `{}`},
 	}
 	if err := store.StageRelations(ctx, run.RunID, relations); err != nil {

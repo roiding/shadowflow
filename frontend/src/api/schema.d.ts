@@ -303,7 +303,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                200: components["responses"]["RelationList"];
+                200: components["responses"]["BoardRelationList"];
                 400: components["responses"]["Error"];
             };
         };
@@ -1320,6 +1320,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description 同步运行及原始计数；历史运行的计数保留当时采集口径。 */
         RelationSyncRun: {
             run_id: string;
             /** Format: date */
@@ -1394,6 +1395,16 @@ export interface components {
             last_run_status?: "running" | "success" | "partial" | "failed" | "skipped";
             last_failure?: components["schemas"]["RelationFailure"] | null;
         };
+        BoardMembershipMeta: {
+            /** @enum {string} */
+            board_type: "industry" | "concept";
+            board_code: string;
+            /**
+             * @description 已识别的行情或筛选标签不纳入结构性成分；不表示同步失败，也不影响行情榜单。
+             * @constant
+             */
+            membership_excluded?: true;
+        } & components["schemas"]["RelationFreshnessMeta"];
         RelationChangesMeta: components["schemas"]["RelationFreshnessMeta"] & {
             /** Format: date */
             trade_date: string;
@@ -2176,11 +2187,6 @@ export interface components {
             risk_flags: string[];
         };
         BoardQuoteMeta: {
-            /** Format: date */
-            as_of?: string;
-            /** @enum {string} */
-            board_type?: "industry" | "concept";
-            board_code?: string;
             /** @enum {string} */
             quote_status?: "ready" | "warming" | "stale" | "unavailable";
             /** @description 后台正在查询行情；为 true 时应短轮询直至完成或失败 */
@@ -2220,7 +2226,7 @@ export interface components {
             limit_up_stats_available?: boolean;
             /** @description 事件统计读取失败时的非致命提示。 */
             limit_up_stats_error?: string;
-        } & components["schemas"]["RelationFreshnessMeta"];
+        } & components["schemas"]["BoardMembershipMeta"];
         FocusCondition: {
             /** @enum {string} */
             field: "turnover" | "turnover_rate" | "change_pct" | "control_coefficient" | "dark_money" | "regular_money" | "main_money_inflow" | "dark_activity" | "dark_inflow_ratio" | "rank" | "close_price" | "amplitude" | "volume" | "up_count" | "flat_count" | "down_count";
@@ -2806,6 +2812,18 @@ export interface components {
                 "application/json": {
                     data?: components["schemas"]["StockBoardRelation"][];
                     meta?: components["schemas"]["RelationFreshnessMeta"];
+                };
+            };
+        };
+        /** @description 结构性板块成分；已知行情或筛选标签返回空列表并标记 membership_excluded=true。 */
+        BoardRelationList: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": {
+                    data?: components["schemas"]["StockBoardRelation"][];
+                    meta?: components["schemas"]["BoardMembershipMeta"];
                 };
             };
         };

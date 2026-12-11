@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,7 +12,23 @@ import (
 	"github.com/roiding/shadowflow/internal/graymarket"
 	"github.com/roiding/shadowflow/internal/limitup"
 	"github.com/roiding/shadowflow/internal/repository"
+	"modernc.org/sqlite"
 )
+
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("excluded_membership_board", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		code, _ := args[0].(string)
+		name, _ := args[1].(string)
+		return int64(boolInt(graymarket.IsExcludedMembershipBoard(graymarket.BoardConcept, code, name))), nil
+	})
+}
+
+func trackedMembershipSQL(table string) string {
+	if table != "" {
+		table += "."
+	}
+	return `CASE WHEN ` + table + `board_type='concept' THEN excluded_membership_board(` + table + `board_code,` + table + `board_name)=0 ELSE 1 END`
+}
 
 func (s *Store) StartRelationSync(ctx context.Context, run repository.RelationSyncRun) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO relation_sync_run
@@ -75,36 +92,45 @@ func (s *Store) ApplyRelationScan(ctx context.Context, runID, tradeDate string, 
 		return result, ErrRelationCheckpointLost
 	}
 
+	tracked := trackedMembershipSQL("")
+	currentTracked := trackedMembershipSQL("current")
+	changeTracked := trackedMembershipSQL("change")
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_stage WHERE run_id=?`, runID).Scan(&result.RelationCount); err != nil {
 		return result, err
 	}
 	if result.RelationCount == 0 {
 		return result, fmt.Errorf("%w: relation scan produced no records", repository.ErrRelationScanRejected)
 	}
-	var boardCount int
-	if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT board_type || ':' || board_code)
-FROM stock_board_relation_stage WHERE run_id=?`, runID).Scan(&boardCount); err != nil {
+	var boardCount, untrackedBoards, conflictingBoards int
+	if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT staged.board_type || ':' || staged.board_code),
+sum(NOT (`+trackedMembershipSQL("staged")+`)),sum(CASE WHEN staged.board_type='concept'
+THEN excluded_membership_board(staged.board_code,(SELECT board_name FROM stock_board_relation_current
+WHERE board_type='concept' AND board_code=staged.board_code LIMIT 1)) ELSE 0 END)
+FROM (SELECT DISTINCT board_type,board_code,board_name FROM stock_board_relation_stage WHERE run_id=?) AS staged`, runID).Scan(&boardCount, &untrackedBoards, &conflictingBoards); err != nil {
 		return result, err
+	}
+	if untrackedBoards != 0 {
+		return result, fmt.Errorf("%w: staged rows contain untracked memberships", repository.ErrRelationScanRejected)
+	}
+	if conflictingBoards != 0 {
+		return result, fmt.Errorf("%w: tracked catalog conflicts with preserved membership board codes", repository.ErrRelationScanRejected)
 	}
 	if checkpointErr == nil {
 		var complete, expected int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(complete),0),COALESCE(sum(relation_count),0)
-FROM relation_board_checkpoint WHERE trade_date=?`, tradeDate).Scan(&boardCount, &complete, &expected); err != nil {
+FROM relation_board_checkpoint WHERE trade_date=? AND `+tracked, tradeDate).Scan(&boardCount, &complete, &expected); err != nil {
 			return result, err
 		}
 		if complete != boardCount || expected != result.RelationCount {
 			return result, fmt.Errorf("%w: staged rows do not match the complete checkpoint", repository.ErrRelationScanRejected)
 		}
 	}
-	var baselineCount, currentCount int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_baseline`).Scan(&baselineCount); err != nil {
-		return result, err
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_current`).Scan(&currentCount); err != nil {
+	var hasBaseline bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stock_board_relation_baseline)`).Scan(&hasBaseline); err != nil {
 		return result, err
 	}
 
-	if baselineCount == 0 {
+	if !hasBaseline {
 		result.BaselineBuilt = true
 		_, err = tx.ExecContext(ctx, `INSERT INTO stock_board_relation_baseline
 (baseline_date,stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
@@ -123,31 +149,31 @@ relation_source,relation_scope,?,detected_at,raw_data FROM stock_board_relation_
 			return result, err
 		}
 	} else {
-		if currentCount == 0 {
-			return result, fmt.Errorf("relation baseline exists but current state is empty")
+		var hasCurrent bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stock_board_relation_current WHERE `+tracked+`)`).Scan(&hasCurrent); err != nil {
+			return result, err
 		}
-		var currentOnly, stageOnly int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_current current
+		if !hasCurrent {
+			return result, fmt.Errorf("%w: relation baseline exists but tracked current state is empty", repository.ErrRelationScanRejected)
+		}
+		var currentDiffers, stageDiffers bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stock_board_relation_current current
 LEFT JOIN stock_board_relation_stage stage ON stage.run_id=? AND stage.stock_code=current.stock_code
 AND stage.board_code=current.board_code AND stage.relation_source=current.relation_source
-AND stage.relation_scope=current.relation_scope WHERE stage.stock_code IS NULL`, runID).Scan(&currentOnly); err != nil {
+AND stage.relation_scope=current.relation_scope WHERE stage.stock_code IS NULL AND `+currentTracked+`)`, runID).Scan(&currentDiffers); err != nil {
 			return result, err
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_stage stage
+		if !currentDiffers {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stock_board_relation_stage stage
 LEFT JOIN stock_board_relation_current current ON current.stock_code=stage.stock_code
 AND current.board_code=stage.board_code AND current.relation_source=stage.relation_source
-AND current.relation_scope=stage.relation_scope WHERE stage.run_id=? AND current.stock_code IS NULL`, runID).Scan(&stageOnly); err != nil {
-			return result, err
+AND current.relation_scope=stage.relation_scope AND `+currentTracked+`
+	WHERE stage.run_id=? AND current.stock_code IS NULL)`, runID).Scan(&stageDiffers); err != nil {
+				return result, err
+			}
 		}
-		if currentOnly == 0 && stageOnly == 0 {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_current
-(stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
-relation_source,relation_scope,since_date,detected_at,raw_data)
-SELECT stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
-relation_source,relation_scope,?,detected_at,raw_data FROM stock_board_relation_stage WHERE run_id=? AND true
-ON CONFLICT(stock_code,board_code,relation_source,relation_scope) DO UPDATE SET
-stock_market=excluded.stock_market,stock_name=excluded.stock_name,board_name=excluded.board_name,
-board_type=excluded.board_type,source_order=excluded.source_order,detected_at=excluded.detected_at,raw_data=excluded.raw_data`, tradeDate, runID); err != nil {
+		if !currentDiffers && !stageDiffers {
+			if err := upsertTrackedRelationCurrent(ctx, tx, runID, tradeDate, result.RelationCount); err != nil {
 				return result, err
 			}
 			finishedAt := time.Now().UTC()
@@ -171,16 +197,21 @@ WHERE run_id=?`, boardCount, result.RelationCount, formatTimestamp(finishedAt), 
 		// day's net change set. Restore the state that existed before the
 		// earlier attempt (preserving historical since_date), then compare the
 		// new complete scan against it.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_current
-WHERE EXISTS (SELECT 1 FROM stock_board_relation_change change
+		if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_current AS current
+WHERE `+currentTracked+` AND EXISTS (SELECT 1 FROM stock_board_relation_change change
 WHERE change.effective_date=? AND change.change_type='added'
-AND change.stock_code=stock_board_relation_current.stock_code
-AND change.board_code=stock_board_relation_current.board_code
-AND change.relation_source=stock_board_relation_current.relation_source
-AND change.relation_scope=stock_board_relation_current.relation_scope)`, tradeDate); err != nil {
+AND change.stock_code=current.stock_code AND change.board_code=current.board_code
+AND change.relation_source=current.relation_source AND change.relation_scope=current.relation_scope
+AND `+changeTracked+`)`, tradeDate); err != nil {
 			return result, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_current
+		var expectedRestores int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_change AS change
+WHERE change.effective_date=? AND change.change_type='removed' AND `+changeTracked, tradeDate).Scan(&expectedRestores); err != nil {
+			return result, err
+		}
+		if expectedRestores > 0 {
+			restored, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_current
 (stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
 relation_source,relation_scope,since_date,detected_at,raw_data)
 SELECT change.stock_code,change.stock_market,change.stock_name,change.board_code,change.board_name,change.board_type,change.source_order,
@@ -189,30 +220,35 @@ COALESCE(
     (SELECT max(prev.effective_date) FROM stock_board_relation_change prev
      WHERE prev.effective_date<change.effective_date AND prev.change_type='added'
        AND prev.stock_code=change.stock_code AND prev.board_code=change.board_code
-       AND prev.relation_source=change.relation_source AND prev.relation_scope=change.relation_scope),
+       AND prev.relation_source=change.relation_source AND prev.relation_scope=change.relation_scope
+       AND `+trackedMembershipSQL("prev")+`),
     (SELECT max(base.baseline_date) FROM stock_board_relation_baseline base
      WHERE base.baseline_date<=change.effective_date
        AND base.stock_code=change.stock_code AND base.board_code=change.board_code
-       AND base.relation_source=change.relation_source AND base.relation_scope=change.relation_scope),
+       AND base.relation_source=change.relation_source AND base.relation_scope=change.relation_scope
+       AND `+trackedMembershipSQL("base")+`),
     change.effective_date
 ),
 change.detected_at,change.raw_data
 FROM stock_board_relation_change AS change WHERE change.effective_date=? AND change.change_type='removed'
+AND `+changeTracked+`
 ON CONFLICT(stock_code,board_code,relation_source,relation_scope) DO UPDATE SET
 stock_market=excluded.stock_market,stock_name=excluded.stock_name,board_name=excluded.board_name,
 board_type=excluded.board_type,source_order=excluded.source_order,detected_at=excluded.detected_at,
-raw_data=excluded.raw_data`, tradeDate); err != nil {
+raw_data=excluded.raw_data WHERE `+trackedMembershipSQL("stock_board_relation_current"), tradeDate)
+			if err != nil {
+				return result, err
+			}
+			if err := verifyTrackedMembershipWrites(restored, expectedRestores); err != nil {
+				return result, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_change WHERE effective_date=? AND `+tracked, tradeDate); err != nil {
 			return result, err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_change WHERE effective_date=?`, tradeDate); err != nil {
-			return result, err
-		}
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_current`).Scan(&currentCount); err != nil {
-			return result, err
-		}
-		var currentBoardCount int
-		if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT board_type || ':' || board_code)
-FROM stock_board_relation_current`).Scan(&currentBoardCount); err != nil {
+		var currentCount, currentBoardCount int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*),count(DISTINCT board_type || ':' || board_code)
+FROM stock_board_relation_current WHERE `+tracked).Scan(&currentCount, &currentBoardCount); err != nil {
 			return result, err
 		}
 		if currentCount >= 1000 && result.RelationCount*100 < currentCount*minimumRetainedPercent {
@@ -221,21 +257,7 @@ FROM stock_board_relation_current`).Scan(&currentBoardCount); err != nil {
 		if currentBoardCount >= 100 && boardCount*100 < currentBoardCount*minimumRetainedPercent {
 			return result, fmt.Errorf("%w: relation board catalog shrank unexpectedly: previous %d boards, current %d", repository.ErrRelationScanRejected, currentBoardCount, boardCount)
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_stage stage
-LEFT JOIN stock_board_relation_current current ON current.stock_code=stage.stock_code
-AND current.board_code=stage.board_code AND current.relation_source=stage.relation_source
-AND current.relation_scope=stage.relation_scope
-WHERE stage.run_id=? AND current.stock_code IS NULL`, runID).Scan(&result.AddedCount); err != nil {
-			return result, err
-		}
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_board_relation_current current
-LEFT JOIN stock_board_relation_stage stage ON stage.run_id=? AND stage.stock_code=current.stock_code
-AND stage.board_code=current.board_code AND stage.relation_source=current.relation_source
-AND stage.relation_scope=current.relation_scope WHERE stage.stock_code IS NULL`, runID).Scan(&result.RemovedCount); err != nil {
-			return result, err
-		}
-
-		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO stock_board_relation_change
+		added, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_change
 (effective_date,change_type,stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
 relation_source,relation_scope,detected_at,run_id,raw_data)
 SELECT ?,'added',stage.stock_code,stage.stock_market,stage.stock_name,stage.board_code,stage.board_name,
@@ -243,12 +265,16 @@ stage.board_type,stage.source_order,stage.relation_source,stage.relation_scope,?
 FROM stock_board_relation_stage stage
 LEFT JOIN stock_board_relation_current current ON current.stock_code=stage.stock_code
 AND current.board_code=stage.board_code AND current.relation_source=stage.relation_source
-AND current.relation_scope=stage.relation_scope
+AND current.relation_scope=stage.relation_scope AND `+currentTracked+`
 WHERE stage.run_id=? AND current.stock_code IS NULL`, tradeDate, formatTimestamp(detectedAt), runID)
 		if err != nil {
 			return result, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO stock_board_relation_change
+		addCount, err := added.RowsAffected()
+		if err != nil {
+			return result, err
+		}
+		removed, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_change
 (effective_date,change_type,stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
 relation_source,relation_scope,detected_at,run_id,raw_data)
 SELECT ?,'removed',current.stock_code,current.stock_market,current.stock_name,current.board_code,current.board_name,
@@ -256,26 +282,23 @@ current.board_type,current.source_order,current.relation_source,current.relation
 FROM stock_board_relation_current current
 LEFT JOIN stock_board_relation_stage stage ON stage.run_id=? AND stage.stock_code=current.stock_code
 AND stage.board_code=current.board_code AND stage.relation_source=current.relation_source
-AND stage.relation_scope=current.relation_scope WHERE stage.stock_code IS NULL`, tradeDate, formatTimestamp(detectedAt), runID, runID)
+AND stage.relation_scope=current.relation_scope WHERE stage.stock_code IS NULL AND `+currentTracked, tradeDate, formatTimestamp(detectedAt), runID, runID)
 		if err != nil {
 			return result, err
 		}
+		removeCount, err := removed.RowsAffected()
+		if err != nil {
+			return result, err
+		}
+		result.AddedCount, result.RemovedCount = int(addCount), int(removeCount)
 		_, err = tx.ExecContext(ctx, `DELETE FROM stock_board_relation_current AS current
-WHERE NOT EXISTS (SELECT 1 FROM stock_board_relation_stage stage WHERE stage.run_id=?
+WHERE `+currentTracked+` AND NOT EXISTS (SELECT 1 FROM stock_board_relation_stage stage WHERE stage.run_id=?
 AND stage.stock_code=current.stock_code AND stage.board_code=current.board_code
 AND stage.relation_source=current.relation_source AND stage.relation_scope=current.relation_scope)`, runID)
 		if err != nil {
 			return result, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO stock_board_relation_current
-(stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
-relation_source,relation_scope,since_date,detected_at,raw_data)
-SELECT stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
-relation_source,relation_scope,?,detected_at,raw_data FROM stock_board_relation_stage WHERE run_id=? AND true
-ON CONFLICT(stock_code,board_code,relation_source,relation_scope) DO UPDATE SET
-stock_market=excluded.stock_market,stock_name=excluded.stock_name,board_name=excluded.board_name,
-board_type=excluded.board_type,source_order=excluded.source_order,detected_at=excluded.detected_at,raw_data=excluded.raw_data`, tradeDate, runID)
-		if err != nil {
+		if err := upsertTrackedRelationCurrent(ctx, tx, runID, tradeDate, result.RelationCount); err != nil {
 			return result, err
 		}
 	}
@@ -297,6 +320,33 @@ WHERE run_id=?`, boardCount, result.RelationCount, result.AddedCount, result.Rem
 		return result, err
 	}
 	return result, nil
+}
+
+func upsertTrackedRelationCurrent(ctx context.Context, tx *sql.Tx, runID, tradeDate string, expected int) error {
+	writes, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_current
+(stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
+relation_source,relation_scope,since_date,detected_at,raw_data)
+SELECT stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
+relation_source,relation_scope,?,detected_at,raw_data FROM stock_board_relation_stage WHERE run_id=?
+ON CONFLICT(stock_code,board_code,relation_source,relation_scope) DO UPDATE SET
+stock_market=excluded.stock_market,stock_name=excluded.stock_name,board_name=excluded.board_name,
+board_type=excluded.board_type,source_order=excluded.source_order,detected_at=excluded.detected_at,raw_data=excluded.raw_data
+WHERE `+trackedMembershipSQL("stock_board_relation_current"), tradeDate, runID)
+	if err != nil {
+		return err
+	}
+	return verifyTrackedMembershipWrites(writes, expected)
+}
+
+func verifyTrackedMembershipWrites(writes sql.Result, expected int) error {
+	affected, err := writes.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != int64(expected) {
+		return fmt.Errorf("%w: tracked scan conflicts with preserved membership rows", repository.ErrRelationScanRejected)
+	}
+	return nil
 }
 
 func (s *Store) FailRelationSync(ctx context.Context, run repository.RelationSyncRun) error {
@@ -492,9 +542,10 @@ func (s *Store) StockBoardRelationsBatch(ctx context.Context, stockCodes []strin
 // CurrentBoardMembershipStats returns the current stored board breadth used
 // only to weight Eastmoney fallback labels. It does not scan upstream.
 func (s *Store) CurrentBoardMembershipStats(ctx context.Context) (map[string]int, int, error) {
+	tracked := trackedMembershipSQL("")
 	rows, err := s.readDB().QueryContext(ctx, `SELECT board_type,board_code,count(DISTINCT stock_code)
 FROM stock_board_relation_current
-WHERE NOT (stock_market=0 AND stock_code LIKE '92%')
+WHERE NOT (stock_market=0 AND stock_code LIKE '92%') AND `+tracked+`
 GROUP BY board_type,board_code`)
 	if err != nil {
 		return nil, 0, err
@@ -517,7 +568,7 @@ GROUP BY board_type,board_code`)
 	}
 	var documents int
 	if err := s.readDB().QueryRowContext(ctx, `SELECT count(DISTINCT stock_code) FROM stock_board_relation_current
-WHERE NOT (stock_market=0 AND stock_code LIKE '92%')`).Scan(&documents); err != nil {
+WHERE NOT (stock_market=0 AND stock_code LIKE '92%') AND `+tracked).Scan(&documents); err != nil {
 		return nil, 0, err
 	}
 	return counts, documents, nil
@@ -572,7 +623,7 @@ func (s *Store) relationsAsOf(ctx context.Context, asOf, filter string, filterAr
 )
 SELECT stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
        relation_source,relation_scope,effective_date,detected_at,raw_data
-FROM latest WHERE event_rank=1 AND change_type='added' ORDER BY ` + orderBy
+FROM latest WHERE event_rank=1 AND change_type='added' AND ` + trackedMembershipSQL("") + ` ORDER BY ` + orderBy
 	args := []any{asOf}
 	args = append(args, filterArgs...)
 	args = append(args, asOf)
@@ -585,7 +636,7 @@ FROM latest WHERE event_rank=1 AND change_type='added' ORDER BY ` + orderBy
 }
 
 func (s *Store) RelationChanges(ctx context.Context, tradeDate string, boardType graymarket.BoardType) ([]graymarket.StockBoardRelationChange, error) {
-	where := "effective_date=?"
+	where := "effective_date=? AND " + trackedMembershipSQL("")
 	args := []any{tradeDate}
 	if boardType != "" {
 		where += " AND board_type=?"

@@ -65,19 +65,30 @@ func (s *Service) CollectStockBoardRelations(ctx context.Context, requestedTrade
 	// not cause unnecessary constituent requests for the industry catalog.
 	seenBoards := make(map[string]graymarket.BoardType, 1024)
 	catalog := make([]graymarket.Board, 0, 1024)
+	excludedBoards := 0
 	for _, boardType := range []graymarket.BoardType{graymarket.BoardIndustry, graymarket.BoardConcept} {
 		boards, err := s.fetchBoardCatalog(ctx, boardType)
 		if err != nil {
 			return fail(err)
 		}
+		retainedBefore := len(catalog)
 		for _, board := range boards {
 			if previous, duplicate := seenBoards[board.Code]; duplicate {
 				return fail(fmt.Errorf("board code %s appears in both %s and %s catalogs", board.Code, previous, board.Type))
 			}
 			seenBoards[board.Code] = board.Type
+			if graymarket.IsExcludedMembershipBoard(board.Type, board.Code, board.Name) {
+				excludedBoards++
+				continue
+			}
 			catalog = append(catalog, board)
 		}
+		if len(catalog) == retainedBefore {
+			return fail(fmt.Errorf("%w: no structural %s boards in relation catalog", repository.ErrRelationScanRejected, boardType))
+		}
 	}
+	s.logger.Info("stock-board membership catalog filtered", "trade_date", tradeDate,
+		"structural_boards", len(catalog), "excluded_boards", excludedBoards)
 	if currentTradeDate() != tradeDate {
 		return fail(fmt.Errorf("%w: expected %s after reading catalogs", errRelationObservationDateChanged, tradeDate))
 	}

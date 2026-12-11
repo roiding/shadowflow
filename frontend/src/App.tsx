@@ -929,6 +929,12 @@ function ConstituentPanel({ board, boardType, tradeDate, stocks, loading, error,
   }, [board?.code, query, displaySort.key, displaySort.direction])
   useEffect(() => setPage((current) => Math.max(1, Math.min(current, pages || 1))), [pages])
   useEffect(() => onPageChange(page), [page, onPageChange])
+  if (quoteMeta?.membership_excluded) {
+    return <section className="constituent-panel">
+      <div className="constituent-heading"><div><p className="eyebrow">级联成分股</p><h3>{board?.name ?? quoteMeta.board_code}</h3></div></div>
+      <InlineNotice kind="info" text="行情/筛选标签，不纳入所属成分。" />
+    </section>
+  }
   const onSort = (key: ConstituentSortKey) => setSort((current) => ({ key, direction: current.key === key && current.direction === 'asc' ? 'desc' : 'asc' }))
   const quoteTime = stocks.find((stock) => stock.quote_available && stock.quote_time)?.quote_time
   const quoteReady = Boolean(quoteMeta?.quote_available && stocks.some((stock) => stock.quote_available))

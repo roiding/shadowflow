@@ -80,6 +80,53 @@ func getBoardQuotes(t *testing.T, server *Server, boardType string) boardQuotePa
 	return payload
 }
 
+func TestBoardMemberEndpointsDistinguishRankOnlyLabels(testingT *testing.T) {
+	server, store := testServer(testingT, "")
+	defer store.Close()
+	seedQuoteRelations(testingT, store)
+	for _, endpoint := range []string{"stocks", "quotes"} {
+		for _, example := range []struct {
+			board    string
+			excluded bool
+			count    int
+		}{
+			{board: "concept/BK1633", excluded: true},
+			{board: "concept/BK101", count: 2},
+			{board: "industry/BK001", count: 2},
+			{board: "industry/BK1633"},
+		} {
+			testingT.Run(example.board+"/"+endpoint, func(test *testing.T) {
+				response := httptest.NewRecorder()
+				server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/boards/"+example.board+"/"+endpoint+"?as_of=2026-09-14", nil))
+				if response.Code != http.StatusOK {
+					test.Fatalf("status=%d body=%s", response.Code, response.Body)
+				}
+				var payload struct {
+					Data []json.RawMessage `json:"data"`
+					Meta struct {
+						MembershipExcluded *bool  `json:"membership_excluded"`
+						Freshness          string `json:"freshness"`
+						QuoteRefreshing    bool   `json:"quote_refreshing"`
+					} `json:"meta"`
+				}
+				if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+					test.Fatal(err)
+				}
+				if payload.Data == nil || len(payload.Data) != example.count || payload.Meta.Freshness != "current" {
+					test.Fatalf("expected %d members and current relation snapshot, got %s", example.count, response.Body)
+				}
+				if example.excluded {
+					if payload.Meta.MembershipExcluded == nil || !*payload.Meta.MembershipExcluded || payload.Meta.QuoteRefreshing {
+						test.Fatalf("rank-only board should be explicitly excluded with no refreshing: %s", response.Body)
+					}
+				} else if payload.Meta.MembershipExcluded != nil {
+					test.Fatalf("unexcluded board unexpectedly reports membership_excluded: %s", response.Body)
+				}
+			})
+		}
+	}
+}
+
 type warmingQuoteSource struct {
 	calls   atomic.Int32
 	started chan struct{}

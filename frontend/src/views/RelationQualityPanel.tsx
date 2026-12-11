@@ -148,7 +148,7 @@ export function RelationQualityPanel({ date }: { date: string }) {
       </p>
       {statusData?.recent_runs && statusData.recent_runs.length > 0 && (
         <div className="relation-runs">
-          <span className="relation-metric-label">最近运行</span>
+          <span className="relation-metric-label">最近运行（按当时采集口径）</span>
           {statusData.recent_runs.map((run: RelationSyncRunInfo) => (
             <div className="relation-run-row" key={run.run_id} data-status={run.status}>
               <span>{run.trade_date} {formatMoment(run.started_at)}</span>

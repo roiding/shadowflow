@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +63,7 @@ func TestCollectStockBoardRelationsBuildsBaselineAndChanges(t *testing.T) {
 	source := &fakeRelationSource{
 		boards: map[graymarket.BoardType][]graymarket.Board{
 			graymarket.BoardIndustry: {{Code: "BK001", Name: "银行", Type: graymarket.BoardIndustry, SourceRank: 1}},
-			graymarket.BoardConcept:  {{Code: "BK101", Name: "融资融券", Type: graymarket.BoardConcept, SourceRank: 1}},
+			graymarket.BoardConcept:  {{Code: "BK101", Name: "数字经济", Type: graymarket.BoardConcept, SourceRank: 1}},
 		},
 		constituents: map[string][]graymarket.StockBoardRelation{
 			"BK001": {collectorTestRelation("000001", "BK001", graymarket.BoardIndustry)},
@@ -114,6 +115,102 @@ func TestCollectStockBoardRelationsDoesNotApplyPartialScan(t *testing.T) {
 	}
 	if exists, err := service.HasStockBoardRelations(context.Background(), "2026-08-14"); err != nil || exists {
 		t.Fatal("failed relation sync was marked successful")
+	}
+}
+
+func TestCollectStockBoardRelationsSkipsScreeningConcepts(testingT *testing.T) {
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		testingT.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	pinRelationNow(testingT, time.Date(2026, 12, 11, 8, 0, 0, 0, time.FixedZone("Asia/Shanghai", 8*60*60)))
+	tradeDate := currentTradeDate()
+	source := &fakeRelationSource{
+		boards: map[graymarket.BoardType][]graymarket.Board{
+			graymarket.BoardIndustry: {{Code: "BK0448", Name: "通信设备", Type: graymarket.BoardIndustry}},
+			graymarket.BoardConcept: {
+				{Code: "BK1633", Name: "昨日高振幅", Type: graymarket.BoardConcept},
+				{Code: "BK1128", Name: "CPO概念", Type: graymarket.BoardConcept},
+				{Code: "BK9998", Name: "2027年三季报预增", Type: graymarket.BoardConcept},
+			},
+		},
+		constituents: map[string][]graymarket.StockBoardRelation{
+			"BK0448": {collectorTestRelation("000001", "BK0448", graymarket.BoardIndustry)},
+			"BK1128": {collectorTestRelation("000001", "BK1128", graymarket.BoardConcept)},
+		},
+		constituentErr: map[string]error{
+			"BK1633": errors.New("screening constituents unavailable"),
+			"BK9998": errors.New("report screening constituents unavailable"),
+		},
+		onConstituents: func() {
+			checkpoint, err := store.RelationCheckpoint(ctx, tradeDate)
+			if err != nil || checkpoint == nil || checkpoint.TotalBoards != 2 {
+				testingT.Fatalf("expected only industry and structural concept in checkpoint: checkpoint=%+v err=%v", checkpoint, err)
+			}
+		},
+	}
+	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	service.relationReadGap = 0
+	if err := service.CollectStockBoardRelations(ctx, tradeDate); err != nil {
+		testingT.Fatalf("screening concepts blocked the structural relation scan: %v", err)
+	}
+	wantCodes := []string{"BK0448", "BK1128"}
+	if !slices.Equal(source.requestedBoards, wantCodes) {
+		testingT.Fatalf("unexpected constituent requests: got %v, want %v", source.requestedBoards, wantCodes)
+	}
+	relations, err := store.StockBoardRelations(ctx, "000001", tradeDate)
+	if err != nil || len(relations) != len(wantCodes) {
+		testingT.Fatalf("expected only structural relations: records=%+v err=%v", relations, err)
+	}
+	for _, code := range wantCodes {
+		if !slices.ContainsFunc(relations, func(relation graymarket.StockBoardRelation) bool { return relation.BoardCode == code }) {
+			testingT.Fatalf("structural board %s missing from published relations: %v", code, relations)
+		}
+	}
+}
+
+func TestCollectStockBoardRelationsRejectsEmptyStructuralConceptCatalog(testingT *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		concepts []graymarket.Board
+	}{
+		{name: "empty"},
+		{name: "fully excluded", concepts: []graymarket.Board{{Code: "BK1633", Name: "昨日高振幅", Type: graymarket.BoardConcept}}},
+	} {
+		testingT.Run(testCase.name, func(test *testing.T) {
+			store, err := sqlite.Open(":memory:")
+			if err != nil {
+				test.Fatal(err)
+			}
+			defer store.Close()
+			ctx := context.Background()
+			pinRelationNow(test, time.Date(2026, 12, 11, 8, 0, 0, 0, time.FixedZone("Asia/Shanghai", 8*60*60)))
+			tradeDate := currentTradeDate()
+			source := &fakeRelationSource{
+				boards: map[graymarket.BoardType][]graymarket.Board{
+					graymarket.BoardIndustry: {{Code: "BK0448", Name: "通信设备", Type: graymarket.BoardIndustry}},
+					graymarket.BoardConcept:  testCase.concepts,
+				},
+				constituents: map[string][]graymarket.StockBoardRelation{
+					"BK0448": {collectorTestRelation("000001", "BK0448", graymarket.BoardIndustry)},
+				},
+			}
+			service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err := service.CollectStockBoardRelations(ctx, tradeDate); !errors.Is(err, repository.ErrRelationScanRejected) {
+				test.Fatalf("expected catalog rejection, got %v", err)
+			}
+			if len(source.requestedBoards) != 0 {
+				test.Fatalf("incomplete catalog started constituent requests: %v", source.requestedBoards)
+			}
+			if checkpoint, err := store.RelationCheckpoint(ctx, tradeDate); err != nil || checkpoint != nil {
+				test.Fatalf("incomplete catalog started checkpoint: checkpoint=%+v err=%v", checkpoint, err)
+			}
+			if exists, err := service.HasStockBoardRelations(ctx, tradeDate); err != nil || exists {
+				test.Fatalf("incomplete catalog published a scan: exists=%v err=%v", exists, err)
+			}
+		})
 	}
 }
 
@@ -178,9 +275,11 @@ func TestCollectStockBoardRelationsRejectsPastAndFutureDates(t *testing.T) {
 	source := &fakeRelationSource{
 		boards: map[graymarket.BoardType][]graymarket.Board{
 			graymarket.BoardIndustry: {{Code: "BK001", Type: graymarket.BoardIndustry}},
+			graymarket.BoardConcept:  {{Code: "BK101", Name: "数字经济", Type: graymarket.BoardConcept}},
 		},
 		constituents: map[string][]graymarket.StockBoardRelation{
 			"BK001": {collectorTestRelation("000001", "BK001", graymarket.BoardIndustry)},
+			"BK101": {collectorTestRelation("000001", "BK101", graymarket.BoardConcept)},
 		},
 	}
 	service := New(source, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -218,9 +317,11 @@ func TestCollectStockBoardRelationsRejectsPublishAcrossShanghaiMidnight(t *testi
 	source := &fakeRelationSource{
 		boards: map[graymarket.BoardType][]graymarket.Board{
 			graymarket.BoardIndustry: {{Code: "BK001", Type: graymarket.BoardIndustry}},
+			graymarket.BoardConcept:  {{Code: "BK101", Name: "数字经济", Type: graymarket.BoardConcept}},
 		},
 		constituents: map[string][]graymarket.StockBoardRelation{
 			"BK001": {collectorTestRelation("000001", "BK001", graymarket.BoardIndustry)},
+			"BK101": {collectorTestRelation("000001", "BK101", graymarket.BoardConcept)},
 		},
 	}
 	source.onConstituents = func() {

@@ -114,6 +114,18 @@ func (s *Server) RelationFreshnessMeta(ctx context.Context, asOf string) (map[st
 	return meta, nil
 }
 
+func (s *Server) boardMembershipMeta(ctx context.Context, asOf string, boardType graymarket.BoardType, boardCode string) (map[string]any, error) {
+	meta, err := s.RelationFreshnessMeta(ctx, asOf)
+	if err != nil {
+		return nil, err
+	}
+	meta["board_type"], meta["board_code"] = boardType, boardCode
+	if graymarket.IsExcludedMembershipBoard(boardType, boardCode, "") {
+		meta["membership_excluded"] = true
+	}
+	return meta, nil
+}
+
 func (s *Server) relationStaleTradingDays(lastSuccessDate, asOf string) (int, bool) {
 	if s.calendar == nil || !s.calendar.Covers(lastSuccessDate) || !s.calendar.Covers(asOf) {
 		return 0, false

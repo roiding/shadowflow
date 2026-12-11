@@ -122,7 +122,7 @@ paths:
         - $ref: "#/components/parameters/Code"
         - $ref: "#/components/parameters/AsOf"
       responses:
-        "200": { $ref: "#/components/responses/RelationList" }
+        "200": { $ref: "#/components/responses/BoardRelationList" }
         "400": { $ref: "#/components/responses/Error" }
   /api/v1/boards/{type}/{code}/quotes:
     get:
@@ -690,6 +690,17 @@ components:
                 type: array
                 items: { $ref: "#/components/schemas/StockBoardRelation" }
               meta: { $ref: "#/components/schemas/RelationFreshnessMeta" }
+    BoardRelationList:
+      description: 结构性板块成分；已知行情或筛选标签返回空列表并标记 membership_excluded=true。
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: array
+                items: { $ref: "#/components/schemas/StockBoardRelation" }
+              meta: { $ref: "#/components/schemas/BoardMembershipMeta" }
     BoardQuoteList:
       description: 成分关系与最新行情快照；行情不可用时仍返回成分关系
       content:
@@ -705,6 +716,7 @@ components:
   schemas:
     RelationSyncRun:
       type: object
+      description: 同步运行及原始计数；历史运行的计数保留当时采集口径。
       required: [run_id, trade_date, status, board_count, relation_count, added_count, removed_count, baseline_built, started_at, duration_ms, error_code, error_message]
       properties:
         run_id: { type: string }
@@ -783,6 +795,15 @@ components:
           oneOf:
             - $ref: "#/components/schemas/RelationFailure"
             - type: "null"
+    BoardMembershipMeta:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/RelationFreshnessMeta"
+      required: [board_type, board_code]
+      properties:
+        board_type: { type: string, enum: [industry, concept] }
+        board_code: { type: string }
+        membership_excluded: { type: boolean, const: true, description: 已识别的行情或筛选标签不纳入结构性成分；不表示同步失败，也不影响行情榜单。 }
     RelationChangesMeta:
       allOf:
         - $ref: "#/components/schemas/RelationFreshnessMeta"
@@ -1493,11 +1514,8 @@ components:
     BoardQuoteMeta:
       type: object
       allOf:
-        - $ref: "#/components/schemas/RelationFreshnessMeta"
+        - $ref: "#/components/schemas/BoardMembershipMeta"
       properties:
-        as_of: { type: string, format: date }
-        board_type: { type: string, enum: [industry, concept] }
-        board_code: { type: string }
         quote_status: { type: string, enum: [ready, warming, stale, unavailable] }
         quote_refreshing: { type: boolean, description: 后台正在查询行情；为 true 时应短轮询直至完成或失败 }
         stale: { type: boolean }

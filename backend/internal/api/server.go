@@ -350,12 +350,11 @@ func (s *Server) boardStocks(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, err)
 		return
 	}
-	meta, err := s.RelationFreshnessMeta(r.Context(), asOf)
+	meta, err := s.boardMembershipMeta(r.Context(), asOf, boardType, boardCode)
 	if err != nil {
 		s.internalError(w, err)
 		return
 	}
-	meta["board_type"], meta["board_code"] = boardType, boardCode
 	meta["relation_source"], meta["relation_scope"] = graymarket.RelationSourceQuoteClist, graymarket.RelationScopeBoardConstituents
 	writeJSON(w, http.StatusOK, envelope{Data: relations, Meta: meta})
 }
@@ -438,7 +437,6 @@ func (s *Server) boardQuotes(w http.ResponseWriter, r *http.Request) {
 
 	quotes := make(map[string]graymarket.StockQuote, len(relations))
 	meta := map[string]any{
-		"as_of": asOf, "board_type": boardType, "board_code": boardCode,
 		"quote_source": "unavailable", "quote_available": false, "quote_status": "unavailable", "stale": false,
 		"quote_refreshing":    false,
 		"dark_data_available": darkCount > 0, "dark_data_count": darkCount,
@@ -446,12 +444,12 @@ func (s *Server) boardQuotes(w http.ResponseWriter, r *http.Request) {
 		"limit_up_stats_first_date": "", "limit_up_stats_latest_date": "", "limit_up_stats_observed_days": 0,
 		"limit_up_stats_available": false, "limit_up_stats_scope": limitup.ScopeDefault,
 	}
-	freshness, err := s.RelationFreshnessMeta(r.Context(), asOf)
+	membership, err := s.boardMembershipMeta(r.Context(), asOf, boardType, boardCode)
 	if err != nil {
 		s.internalError(w, err)
 		return
 	}
-	for key, value := range freshness {
+	for key, value := range membership {
 		meta[key] = value
 	}
 	statsScope := s.limitUpScope
