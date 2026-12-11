@@ -190,7 +190,7 @@ docker compose -f /mnt/data/docker-compose.yml up -d --no-deps --pull never shad
 
 GitHub Actions 位于 `.github/workflows/arm64-image.yaml`。它先在 `verify` 任务中运行 Go race 测试/`go vet`、脚本回归和 React lint/test/build，再传入 `SKIP_BUILD_TESTS=true` 构建 `linux/arm64` 镜像（独立执行 `docker build` 时 `ARG SKIP_BUILD_TESTS=false` 默认仍会在镜像构建阶段运行后端测试/vet 与前端 lint/test/build）；只有 npm 漏洞检查及 `govulncheck` 对实际目标架构的 `shadowflow`、`collect` 两个二进制扫描都成功，才可生成最终镜像。发布前另以 Trivy 检查最终镜像的操作系统和库，HIGH/CRITICAL 告警（包括尚无补丁的告警）会阻止发布；再经 QEMU 只读挂载 `scripts/tests/alpine-smoke.sh` 验证就绪、鉴权、静态页面和 Alpine 备份/日历脚本。所有门槛通过后，`main` 分支推送、`v*` 标签或手工触发才发布 GHCR，Pull Request 不发布。
 
-容器基线固定为 `golang:1.26.11-alpine3.24`、`node:22.23.2-alpine3.24` 和 `alpine:3.24.1`；`golang.org/x/text` 使用 v0.43.0。Go 构建设置 `GOTOOLCHAIN=local`，避免自动改用未核验版本；`go.mod` 的 1.26.0 仅是语言最低要求，不是生产安全补丁要求。本机 Go/Node 无需为部署改装。运行时不包含 Go/Node 工具链，包含服务、采集器、静态前端、SQLite 和用于同花顺登录握手的 Chromium（基础 APK 层缓存于 `VULN_DB_REFRESH` 增量 `apk upgrade` 之前）；Compose 内存限制为 1536 MiB。前端仅为 TypeScript ESLint 的间接依赖固定 `minimatch` 11.0.1，修复 GHSA-g3hv-75wg-m249；不豁免 npm 漏洞门槛。
+容器基线固定为 `golang:1.26.11-alpine3.24`、`node:22.23.2-alpine3.24` 和 `alpine:3.24.1`；`golang.org/x/text` 使用 v0.43.0。Go 构建设置 `GOTOOLCHAIN=local`，避免自动改用未核验版本；`go.mod` 的 1.26.0 仅是语言最低要求，不是生产安全补丁要求。本机 Go/Node 无需为部署改装。运行时不包含 Go/Node 工具链，包含服务、采集器、静态前端、SQLite 和用于同花顺登录握手的 Chromium（基础 APK 层缓存于 `VULN_DB_REFRESH` 增量 `apk upgrade` 之前）；Compose 内存限制为 1536 MiB。前端为 TypeScript ESLint 的间接依赖固定 `minimatch` 11.0.10，并通过锁文件使用 `cross-spawn` 7.1.2。
 
 CI 每轮设置不同的 `VULN_DB_REFRESH`，重新更新运行时 Alpine 包并执行漏洞扫描，不复用旧安全结果。手动源码构建也应刷新该参数：
 
