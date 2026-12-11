@@ -2,7 +2,6 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -273,31 +272,4 @@ func previousTradingDayOf(calendar *tradingcalendar.Calendar, date string) (stri
 		return "", false
 	}
 	return result, true
-}
-
-// ensureAnalyticsSchema is a placeholder guard so future callers fail fast if
-// the label columns are missing on a database that skipped the migration.
-func ensureAnalyticsSchema(tx *sql.Tx) error {
-	rows, err := tx.Query(`SELECT name FROM pragma_table_info('future_return_label')`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	columns := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return err
-		}
-		columns[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, required := range []string{"label_status", "path_close_days"} {
-		if !columns[required] {
-			return fmt.Errorf("future_return_label.%s is missing; run migrateAnalyticsLabelSemantics", required)
-		}
-	}
-	return nil
 }

@@ -317,6 +317,39 @@ func TestManagedWorkerReusesRenewsAndReplacesFailedBinding(testingT *testing.T) 
 	}
 }
 
+func TestManagerPrunesExpiredLeasesAndHidesProxyCredentialsInKey(testingT *testing.T) {
+	proxy := Proxy{Protocol: "socks5", Host: "example.test", Port: 1080, Username: "user", Password: "secret"}
+	if got := proxy.Key(); got != "socks5://example.test:1080" {
+		testingT.Fatalf("Proxy.Key() = %q", got)
+	}
+	if got := proxy.URL().String(); got != "socks5://user:secret@example.test:1080" {
+		testingT.Fatalf("Proxy.URL() = %q", got)
+	}
+	fixture := newControlFixture()
+	manager := fixtureManager(testingT, fixture, 1)
+	manager.mu.Lock()
+	manager.leases["stale-lease"] = leaseSummary{
+		protocol: "http",
+		deadline: fixture.now.Add(-time.Second),
+	}
+	manager.mu.Unlock()
+
+	worker, err := manager.Borrow(context.Background())
+	if err != nil {
+		testingT.Fatal(err)
+	}
+	defer worker.Release()
+	if _, err := worker.Get(context.Background(), "https://push2his.eastmoney.com", nil); err != nil {
+		testingT.Fatal(err)
+	}
+	manager.mu.Lock()
+	_, leaked := manager.leases["stale-lease"]
+	manager.mu.Unlock()
+	if leaked {
+		testingT.Fatal("expired lease was not pruned from manager.leases")
+	}
+}
+
 func TestManagedWorkerRejectsBadProofAndDoesNotBypassFailedDelete(testingT *testing.T) {
 	for _, condition := range []string{"wrong-scope", "stale-proof", "failed-delete", "duplicate"} {
 		testingT.Run(condition, func(test *testing.T) {

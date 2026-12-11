@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -324,38 +327,43 @@ func hashArchiveData(ctx context.Context, tx *sql.Tx, tradeDate string) (string,
 func hashArchiveDataWith(ctx context.Context, queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, tradeDate string) (string, error) {
+	startBound, endBound, err := shanghaiDayUTCBounds(tradeDate)
+	if err != nil {
+		return "", err
+	}
 	digest := sha256.New()
 	queries := []struct {
 		name  string
 		query string
+		args  []any
 	}{
 		{"rank_snapshot", `SELECT snapshot_at,trade_date,requested_date,snapshot_kind,rank_type,rank,market,code,name,
 quote_time,latest_price_raw,open_price,high_price,low_price,close_price,previous_close,change_value,
 change_pct,volume,turnover,turnover_rate,amplitude,quote_available,money_available,dark_money,regular_money,
 main_money_inflow,dark_activity,dark_inflow_ratio,up_count,flat_count,down_count,leader_name,
 leader_code,source_version,source_sort_flag,source_descending
-FROM rank_snapshot WHERE trade_date=? AND snapshot_kind='daily_close' ORDER BY rank_type,market,code`},
+FROM rank_snapshot WHERE trade_date=? AND snapshot_kind='daily_close' ORDER BY rank_type,market,code`, []any{tradeDate}},
 		{"board_money", `SELECT snapshot_at,trade_date,rank_type,rank,market,code,name,
 dark_money,regular_money,main_money_inflow,money_available,source_time
-FROM board_money_5m WHERE trade_date=? ORDER BY rank_type,snapshot_at,market,code`},
+FROM board_money_5m WHERE trade_date=? ORDER BY rank_type,snapshot_at,market,code`, []any{tradeDate}},
 		{"stock_research", `SELECT trade_date,minute_index,market,code,money_rank,dark_money,
 regular_money,main_money_inflow,money_available,open_price_e4,high_price_e4,low_price_e4,close_price_e4,
 volume,turnover,amplitude_ppm,change_pct_ppm,change_value_e4,turnover_rate_ppm,kline_available
-FROM stock_research_5m WHERE trade_date=? ORDER BY market,code,minute_index`},
+FROM stock_research_5m WHERE trade_date=? ORDER BY market,code,minute_index`, []any{tradeDate}},
 		{"stock_kline_source", `SELECT trade_date,market,code,source,point_count,parser_version
-FROM stock_kline_source WHERE trade_date=? ORDER BY market,code`},
+FROM stock_kline_source WHERE trade_date=? ORDER BY market,code`, []any{tradeDate}},
 		// Kline quality evidence participates in the content hash (except
 		// the observation timestamp): a re-validated archive is a different
 		// archive for revision purposes, and superseding it must mint a new
 		// revision instead of quietly keeping the old content hash.
 		{"stock_kline_quality", `SELECT market,code,parser_version,validation_status,
-source_volume_shares_json,corrections_json FROM stock_kline_quality WHERE trade_date=? ORDER BY market,code`},
+source_volume_shares_json,corrections_json FROM stock_kline_quality WHERE trade_date=? ORDER BY market,code`, []any{tradeDate}},
 		{"raw_response", `SELECT snapshot_at,snapshot_kind,rank_type,page,content_encoding,
-compression,body FROM raw_response WHERE date(snapshot_at,'+8 hours')=? AND snapshot_kind='daily_close'
-ORDER BY snapshot_kind,snapshot_at,rank_type,page`},
+compression,body FROM raw_response WHERE snapshot_kind='daily_close' AND snapshot_at>=? AND snapshot_at<?
+ORDER BY snapshot_kind,snapshot_at,rank_type,page`, []any{startBound, endBound}},
 	}
 	for _, item := range queries {
-		if err := hashRows(ctx, queryer, digest, item.name, item.query, tradeDate); err != nil {
+		if err := hashRows(ctx, queryer, digest, item.name, item.query, item.args...); err != nil {
 			return "", err
 		}
 	}
@@ -375,31 +383,72 @@ func hashRows(ctx context.Context, queryer interface {
 		return err
 	}
 	fmt.Fprintf(digest, "table:%s\n", name)
+	values := make([]any, len(columns))
+	destinations := make([]any, len(columns))
+	for index := range values {
+		destinations[index] = &values[index]
+	}
+	prefixes := make([][]byte, len(columns))
+	for index, col := range columns {
+		prefixes[index] = []byte(col + "=")
+	}
+	scratch := make([]byte, 0, 128)
+	zeroByte := [1]byte{0}
+	newlineByte := [1]byte{'\n'}
 	for rows.Next() {
-		values := make([]any, len(columns))
-		destinations := make([]any, len(columns))
-		for index := range values {
-			destinations[index] = &values[index]
-		}
 		if err := rows.Scan(destinations...); err != nil {
 			return err
 		}
 		for index, value := range values {
-			fmt.Fprintf(digest, "%s=", columns[index])
-			switch typed := value.(type) {
-			case []byte:
-				fmt.Fprintf(digest, "b:%d:", len(typed))
-				_, _ = digest.Write(typed)
-			case string:
-				fmt.Fprintf(digest, "s:%d:%s", len(typed), typed)
-			default:
-				fmt.Fprintf(digest, "%T:%v", value, value)
-			}
-			_, _ = digest.Write([]byte{0})
+			_, _ = digest.Write(prefixes[index])
+			scratch = writeHashedValue(digest, scratch[:0], value)
+			_, _ = digest.Write(zeroByte[:])
 		}
-		_, _ = digest.Write([]byte{'\n'})
+		_, _ = digest.Write(newlineByte[:])
 	}
 	return rows.Err()
+}
+
+// writeHashedValue writes the exact byte sequence previously produced by the
+// fmt.Fprintf-based hashRows loop while avoiding per-cell reflection and heap
+// allocations on the 250k-row daily archive hash path.
+func writeHashedValue(digest hash.Hash, scratch []byte, value any) []byte {
+	switch typed := value.(type) {
+	case int64:
+		scratch = append(scratch, "int64:"...)
+		scratch = strconv.AppendInt(scratch, typed, 10)
+		_, _ = digest.Write(scratch)
+	case float64:
+		scratch = append(scratch, "float64:"...)
+		switch {
+		case math.IsNaN(typed):
+			scratch = append(scratch, "NaN"...)
+		case math.IsInf(typed, 1):
+			scratch = append(scratch, "+Inf"...)
+		case math.IsInf(typed, -1):
+			scratch = append(scratch, "-Inf"...)
+		default:
+			scratch = strconv.AppendFloat(scratch, typed, 'g', -1, 64)
+		}
+		_, _ = digest.Write(scratch)
+	case string:
+		scratch = append(scratch, "s:"...)
+		scratch = strconv.AppendInt(scratch, int64(len(typed)), 10)
+		scratch = append(scratch, ':')
+		_, _ = digest.Write(scratch)
+		_, _ = io.WriteString(digest, typed)
+	case []byte:
+		scratch = append(scratch, "b:"...)
+		scratch = strconv.AppendInt(scratch, int64(len(typed)), 10)
+		scratch = append(scratch, ':')
+		_, _ = digest.Write(scratch)
+		_, _ = digest.Write(typed)
+	case nil:
+		_, _ = digest.Write([]byte("<nil>:<nil>"))
+	default:
+		fmt.Fprintf(digest, "%T:%v", value, value)
+	}
+	return scratch
 }
 
 func migrateArchiveRevisions(store *Store) error {

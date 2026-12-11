@@ -1,5 +1,8 @@
 import type { LimitUpEvent, LimitUpLink, LimitUpStock } from './api/limitup'
 import { matchesSearchText } from './pinyinSearch'
+import { formatNumber, formatShanghaiTime, getShanghaiDateString } from './utils/format'
+
+export { formatNumber, getShanghaiDateString }
 
 export type LinkageEventType = 'seal' | 'touch' | 'down'
 
@@ -35,16 +38,6 @@ export interface GraphLayoutResult {
   edges: GraphEdgeLayout[]
 }
 
-export function getShanghaiDateString(dateInstance?: Date): string {
-  const referenceDate = dateInstance ?? new Date()
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(referenceDate)
-}
-
 export function formatPercent(ratioValue: number | null | undefined, fractionDigits = 1): string {
   if (ratioValue === null || ratioValue === undefined || !Number.isFinite(ratioValue)) {
     return '--'
@@ -57,16 +50,6 @@ export function formatPercentPoint(percentValue: number | null | undefined, frac
     return '--'
   }
   return `${percentValue.toFixed(fractionDigits)}%`
-}
-
-export function formatNumber(numericValue: number | null | undefined, fractionDigits = 0): string {
-  if (numericValue === null || numericValue === undefined || !Number.isFinite(numericValue)) {
-    return '--'
-  }
-  return new Intl.NumberFormat('zh-CN', {
-    maximumFractionDigits: fractionDigits,
-    minimumFractionDigits: fractionDigits,
-  }).format(numericValue)
 }
 
 export function formatOpenCountDisplay(openCount: number | null | undefined): string {
@@ -138,24 +121,12 @@ export function formatTimeText(rawTime: string | null | undefined): string {
     const epochMilliseconds = numericEpoch < 1e11 ? numericEpoch * 1000 : numericEpoch
     const timestampDate = new Date(epochMilliseconds)
     if (!Number.isNaN(timestampDate.getTime())) {
-      return timestampDate.toLocaleTimeString('zh-CN', {
-        timeZone: 'Asia/Shanghai',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      })
+      return formatShanghaiTime(timestampDate.toISOString())
     }
   }
   const parsedDate = new Date(trimmed)
   if (!Number.isNaN(parsedDate.getTime())) {
-    return parsedDate.toLocaleTimeString('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    })
+    return formatShanghaiTime(parsedDate.toISOString())
   }
   return trimmed
 }

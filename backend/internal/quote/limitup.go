@@ -29,20 +29,10 @@ func (source *LimitUpLiveQuoteSource) ReadLiveQuotes(ctx context.Context, codes 
 	relations := make([]graymarket.StockBoardRelation, 0, len(codes))
 	seen := make(map[string]struct{}, len(codes))
 	for _, code := range codes {
-		if len(code) != 6 {
+		if !validSixDigitCode(code) {
 			continue
 		}
 		if _, duplicate := seen[code]; duplicate {
-			continue
-		}
-		valid := true
-		for _, char := range code {
-			if char < '0' || char > '9' {
-				valid = false
-				break
-			}
-		}
-		if !valid {
 			continue
 		}
 		seen[code] = struct{}{}
@@ -88,4 +78,16 @@ func stockMarketForCode(code string) int64 {
 		return 1
 	}
 	return 0
+}
+
+func validSixDigitCode(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for index := 0; index < len(code); index++ {
+		if code[index] < '0' || code[index] > '9' {
+			return false
+		}
+	}
+	return true
 }

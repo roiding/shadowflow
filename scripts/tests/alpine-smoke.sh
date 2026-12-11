@@ -2,7 +2,10 @@
 set -eu
 
 # Run inside the already-started CI smoke container, never against a deployment.
-script_dir="$(CDPATH= cd "$(dirname "$0")/.." && pwd)"
+script_dir="${SHADOWFLOW_SCRIPTS_DIR:-$(CDPATH= cd "$(dirname "$0")/.." && pwd)}"
+if [ ! -f "$script_dir/backup.sh" ] && [ -f "/app/scripts/backup.sh" ]; then
+  script_dir="/app/scripts"
+fi
 live_database="${SHADOWFLOW_DATABASE_PATH:-/data/shadowflow.db}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

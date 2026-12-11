@@ -50,15 +50,11 @@ type Config struct {
 	MarketProviderCooldown  time.Duration
 	ProxyPoolURL            string
 	ProxyPoolToken          string
-	ProxyPoolRefreshEvery   time.Duration
 	ProxyPoolRequestTimeout time.Duration
 	ProxyPoolMaxAttempts    int
-	ProxyPoolFailureLimit   int
 	ProxyPoolCooldown       time.Duration
 	ProxyPoolDirectFallback bool
 	ProxyPoolProtocols      []string
-	ProxyPoolStrategy       string
-	ProxyPoolMaxProxies     int
 	ProxyPoolPrewarmCount   int
 	ProxyPoolPrewarmTimeout time.Duration
 	ProxyPoolPollEvery      time.Duration
@@ -72,7 +68,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	timeoutSeconds, err := envInt("SHADOWFLOW_REQUEST_TIMEOUT_SECONDS", 5)
+	timeoutSeconds, err := envInt("SHADOWFLOW_REQUEST_TIMEOUT_SECONDS", 12)
 	if err != nil {
 		return Config{}, err
 	}
@@ -159,19 +155,11 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	proxyPoolRefreshSeconds, err := envInt("SHADOWFLOW_PROXY_POOL_REFRESH_SECONDS", 300)
-	if err != nil {
-		return Config{}, err
-	}
 	proxyPoolRequestTimeoutSeconds, err := envInt("SHADOWFLOW_PROXY_POOL_REQUEST_TIMEOUT_SECONDS", 5)
 	if err != nil {
 		return Config{}, err
 	}
 	proxyPoolMaxAttempts, err := envInt("SHADOWFLOW_PROXY_POOL_MAX_ATTEMPTS", 3)
-	if err != nil {
-		return Config{}, err
-	}
-	proxyPoolFailureLimit, err := envInt("SHADOWFLOW_PROXY_POOL_FAILURE_LIMIT", 2)
 	if err != nil {
 		return Config{}, err
 	}
@@ -183,11 +171,6 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	proxyPoolMaxProxies, err := envInt("SHADOWFLOW_PROXY_POOL_MAX_PROXIES", 500)
-	if err != nil {
-		return Config{}, err
-	}
-	proxyPoolStrategy := env("SHADOWFLOW_PROXY_POOL_STRATEGY", "round_robin")
 	proxyPoolProtocols := envList("SHADOWFLOW_PROXY_POOL_PROTOCOLS", []string{"http", "socks5"})
 	prewarmCount, err := envInt("SHADOWFLOW_PROXY_POOL_PREWARM_COUNT", 8)
 	if err != nil {
@@ -209,9 +192,7 @@ func Load() (Config, error) {
 		pollSeconds < 1 || pollSeconds > 30 || acquireSeconds < 1 || acquireSeconds > 120 {
 		return Config{}, fmt.Errorf("proxy prewarm count, timeout, polling, or acquire timeout is out of range")
 	}
-	// SQLite has one writer and this service does not need a reader fan-out;
-	// keep a single read connection by default to avoid cache/IO contention.
-	readConns, err := envInt("SHADOWFLOW_SQLITE_READ_CONNS", 1)
+	readConns, err := envInt("SHADOWFLOW_SQLITE_READ_CONNS", 4)
 	if err != nil {
 		return Config{}, err
 	}
@@ -233,16 +214,10 @@ func Load() (Config, error) {
 	if marketProviderCooldownSeconds < 10 || marketProviderCooldownSeconds > 3600 {
 		return Config{}, fmt.Errorf("SHADOWFLOW_MARKET_PROVIDER_COOLDOWN_SECONDS must be between 10 and 3600")
 	}
-	if proxyPoolRefreshSeconds < 30 || proxyPoolRefreshSeconds > 86400 ||
-		proxyPoolRequestTimeoutSeconds < 1 || proxyPoolRequestTimeoutSeconds > 60 ||
+	if proxyPoolRequestTimeoutSeconds < 1 || proxyPoolRequestTimeoutSeconds > 60 ||
 		proxyPoolMaxAttempts < 1 || proxyPoolMaxAttempts > 10 ||
-		proxyPoolFailureLimit < 1 || proxyPoolFailureLimit > 20 ||
-		proxyPoolCooldownSeconds < 1 || proxyPoolCooldownSeconds > 86400 ||
-		proxyPoolMaxProxies < 1 || proxyPoolMaxProxies > 10000 {
-		return Config{}, fmt.Errorf("proxy pool refresh, timeout, retry, cooldown, or size setting is out of range")
-	}
-	if proxyPoolStrategy != "round_robin" && proxyPoolStrategy != "random" {
-		return Config{}, fmt.Errorf("SHADOWFLOW_PROXY_POOL_STRATEGY must be round_robin or random")
+		proxyPoolCooldownSeconds < 1 || proxyPoolCooldownSeconds > 86400 {
+		return Config{}, fmt.Errorf("proxy pool timeout, retry, or cooldown setting is out of range")
 	}
 	if calendarRefreshLeadDays < 1 || calendarRefreshLeadDays > 180 {
 		return Config{}, fmt.Errorf("SHADOWFLOW_CALENDAR_REFRESH_LEAD_DAYS must be between 1 and 180")
@@ -287,15 +262,11 @@ func Load() (Config, error) {
 		MarketProviderCooldown:  time.Duration(marketProviderCooldownSeconds) * time.Second,
 		ProxyPoolURL:            strings.TrimSpace(os.Getenv("SHADOWFLOW_PROXY_POOL_URL")),
 		ProxyPoolToken:          strings.TrimSpace(os.Getenv("SHADOWFLOW_PROXY_POOL_TOKEN")),
-		ProxyPoolRefreshEvery:   time.Duration(proxyPoolRefreshSeconds) * time.Second,
 		ProxyPoolRequestTimeout: time.Duration(proxyPoolRequestTimeoutSeconds) * time.Second,
 		ProxyPoolMaxAttempts:    proxyPoolMaxAttempts,
-		ProxyPoolFailureLimit:   proxyPoolFailureLimit,
 		ProxyPoolCooldown:       time.Duration(proxyPoolCooldownSeconds) * time.Second,
 		ProxyPoolDirectFallback: proxyPoolDirectFallback,
 		ProxyPoolProtocols:      proxyPoolProtocols,
-		ProxyPoolStrategy:       proxyPoolStrategy,
-		ProxyPoolMaxProxies:     proxyPoolMaxProxies,
 		ProxyPoolPrewarmCount:   prewarmCount,
 		ProxyPoolPrewarmTimeout: time.Duration(prewarmSeconds) * time.Second,
 		ProxyPoolPollEvery:      time.Duration(pollSeconds) * time.Second,

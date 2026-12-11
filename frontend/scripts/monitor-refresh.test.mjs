@@ -8,7 +8,12 @@ const source = readFileSync(new URL('../src/monitorRefresh.ts', import.meta.url)
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { refreshMonitorQueries, quoteRefreshInterval } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`)
+const {
+  MONITOR_VISIBLE_THROTTLE_MS,
+  refreshMonitorQueries,
+  quoteRefreshInterval,
+  shouldRefreshMonitorOnVisible,
+} = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`)
 
 test('a monitor tick publishes new ranks for both board types and refreshes active details', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } })
@@ -61,6 +66,47 @@ test('a monitor tick publishes new ranks for both board types and refreshes acti
     subscriptions.forEach((unsubscribe) => unsubscribe())
     client.clear()
   }
+})
+
+test('active-only latest refresh avoids refetching inactive board tabs while marking them stale', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } })
+  const calls = new Map()
+  const register = async (key, active) => {
+    const id = key.join('/')
+    const options = {
+      queryKey: key,
+      queryFn: async () => {
+        calls.set(id, (calls.get(id) ?? 0) + 1)
+        return { calls: calls.get(id) }
+      },
+    }
+    if (active) {
+      const observer = new QueryObserver(client, options)
+      const unsubscribe = observer.subscribe(() => {})
+      await observer.refetch()
+      return unsubscribe
+    }
+    await client.fetchQuery(options)
+    return () => {}
+  }
+  const unsubIndustry = await register(['latest', 'industry'], true)
+  await register(['latest', 'concept'], false)
+  try {
+    await refreshMonitorQueries(client, false, 'active')
+    assert.equal(calls.get('latest/industry'), 2)
+    assert.equal(calls.get('latest/concept'), 1, 'inactive board tab is not refetched eagerly')
+    assert.equal(client.getQueryState(['latest', 'concept']).isInvalidated, true)
+  } finally {
+    unsubIndustry()
+    client.clear()
+  }
+})
+
+test('visibility refresh throttle suppresses rapid tab-switch bursts', () => {
+  assert.equal(MONITOR_VISIBLE_THROTTLE_MS, 15_000)
+  assert.equal(shouldRefreshMonitorOnVisible(100_000, 105_000), false)
+  assert.equal(shouldRefreshMonitorOnVisible(100_000, 114_999), false)
+  assert.equal(shouldRefreshMonitorOnVisible(100_000, 115_000), true)
 })
 
 test('missing and failed previous closes retry on a tick without resetting the selected query', async () => {

@@ -3,10 +3,12 @@ package quote
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/roiding/shadowflow/internal/graymarket"
+	"github.com/roiding/shadowflow/internal/tradingcalendar"
 )
 
 type Source interface {
@@ -41,6 +43,7 @@ type entry struct {
 type Cache struct {
 	source         Source
 	logger         *slog.Logger
+	calendar       *tradingcalendar.Calendar
 	location       *time.Location
 	tradingTTL     time.Duration
 	idleTTL        time.Duration
@@ -64,6 +67,13 @@ func NewCache(source Source, logger *slog.Logger) *Cache {
 		staleLimit: 10 * time.Minute, requestTimeout: 5 * time.Second, maxEntries: 256,
 		entries: make(map[string]*entry),
 	}
+}
+
+func (c *Cache) WithCalendar(calendar *tradingcalendar.Calendar) *Cache {
+	c.mu.Lock()
+	c.calendar = calendar
+	c.mu.Unlock()
+	return c
 }
 
 // Snapshot never performs a blocking upstream request. A cache miss starts a
@@ -122,6 +132,9 @@ func (c *Cache) stuckAfter() time.Duration {
 
 func (c *Cache) visible(item *entry, now time.Time) (Snapshot, Status) {
 	snapshot := item.snapshot
+	if snapshot.Quotes != nil {
+		snapshot.Quotes = slices.Clone(snapshot.Quotes)
+	}
 	snapshot.Error = item.lastError
 	if item.lastSuccess.IsZero() {
 		if item.lastError != "" && !item.refreshing {
@@ -144,8 +157,12 @@ func (c *Cache) visible(item *entry, now time.Time) (Snapshot, Status) {
 func (c *Cache) ttl(now time.Time) time.Duration {
 	local := now.In(c.location)
 	minute := local.Hour()*60 + local.Minute()
-	trading := local.Weekday() >= time.Monday && local.Weekday() <= time.Friday &&
-		((minute >= 570 && minute <= 690) || (minute >= 781 && minute <= 900))
+	tradingDay := local.Weekday() >= time.Monday && local.Weekday() <= time.Friday
+	if c.calendar != nil {
+		tradingDay = c.calendar.IsTradingDay(local)
+	}
+	trading := tradingDay &&
+		((minute >= 570 && minute <= 690) || (minute >= 780 && minute <= 900))
 	if trading {
 		return c.tradingTTL
 	}
@@ -168,8 +185,7 @@ func (c *Cache) refresh(key string, relations []graymarket.StockBoardRelation) {
 	defer c.mu.Unlock()
 	item := c.entries[key]
 	if item == nil {
-		item = &entry{}
-		c.entries[key] = item
+		return
 	}
 	item.refreshing = false
 	item.lastError = next.Error

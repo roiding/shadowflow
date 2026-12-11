@@ -41,10 +41,10 @@ func (s *Store) ReadCandidateHistoryMetrics(
 		days = 120
 	}
 
-	dateRows, err := s.readDB().QueryContext(ctx, `SELECT DISTINCT trade_date
-FROM stock_research_5m
-WHERE trade_date <= ? AND minute_index=? AND kline_available=1
-ORDER BY trade_date DESC LIMIT ?`, asOf, minuteIndex, days)
+	dateRows, err := s.readDB().QueryContext(ctx, `SELECT trade_date
+FROM stock_archive_quality
+WHERE trade_date <= ? AND kline_rows > 0
+ORDER BY trade_date DESC LIMIT ?`, asOf, days)
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +62,35 @@ ORDER BY trade_date DESC LIMIT ?`, asOf, minuteIndex, days)
 		return nil, err
 	}
 	dateRows.Close()
+	if len(dates) == 0 {
+		codePlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
+		fallbackArgs := make([]any, 0, len(unique)+3)
+		fallbackArgs = append(fallbackArgs, asOf, minuteIndex)
+		for _, code := range unique {
+			fallbackArgs = append(fallbackArgs, code)
+		}
+		fallbackArgs = append(fallbackArgs, days)
+		fallbackRows, fallbackErr := s.readDB().QueryContext(ctx, `SELECT DISTINCT trade_date
+FROM stock_research_5m
+WHERE trade_date <= ? AND minute_index=? AND code IN (`+codePlaceholders+`) AND kline_available=1
+ORDER BY trade_date DESC LIMIT ?`, fallbackArgs...)
+		if fallbackErr != nil {
+			return nil, fallbackErr
+		}
+		for fallbackRows.Next() {
+			var date string
+			if err := fallbackRows.Scan(&date); err != nil {
+				fallbackRows.Close()
+				return nil, err
+			}
+			dates = append(dates, date)
+		}
+		if err := fallbackRows.Err(); err != nil {
+			fallbackRows.Close()
+			return nil, err
+		}
+		fallbackRows.Close()
+	}
 	if len(dates) == 0 {
 		return result, nil
 	}

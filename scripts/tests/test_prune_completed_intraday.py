@@ -81,6 +81,14 @@ class PruneTests(unittest.TestCase):
         with closing(sqlite3.connect(self.main)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM rank_intraday_work").fetchone()[0], 2)
 
+    def test_null_or_empty_missing_daily_close_json_is_accepted_when_collected(self):
+        with closing(sqlite3.connect(self.main)) as db, db:
+            db.execute("UPDATE research_quality SET missing_daily_close_json=NULL WHERE rank_type='industry'")
+            db.execute("UPDATE research_quality SET missing_daily_close_json='null' WHERE rank_type='concept'")
+        result = prune.prune(self.main, self.cold, "2026-11-14", apply=True)
+        self.assertEqual(result["deleted_work_rows"], 4)
+        self.assertEqual(result["deleted_raw_rows"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

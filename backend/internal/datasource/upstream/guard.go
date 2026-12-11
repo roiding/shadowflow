@@ -215,19 +215,42 @@ func circuitKey(request *http.Request) string {
 }
 
 func (g *Guard) waitSend(ctx context.Context) error {
-	g.rateMu.Lock()
-	defer g.rateMu.Unlock()
-	if wait := time.Until(g.nextSend); wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	g.nextSend = time.Now().Add(time.Duration(float64(time.Second) / g.options.RatePerSecond))
-	return nil
+	interval := time.Duration(float64(time.Second) / g.options.RatePerSecond)
+	g.rateMu.Lock()
+	now := time.Now()
+	sendAt := now
+	if g.nextSend.After(now) {
+		sendAt = g.nextSend
+	}
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline && sendAt.After(deadline) {
+		g.rateMu.Unlock()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	wait := sendAt.Sub(now)
+	reservedNext := sendAt.Add(interval)
+	g.nextSend = reservedNext
+	g.rateMu.Unlock()
+
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		g.rateMu.Lock()
+		if g.nextSend.Equal(reservedNext) {
+			g.nextSend = sendAt
+		}
+		g.rateMu.Unlock()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (g *Guard) acquireProbe(key string) (bool, error) {

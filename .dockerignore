@@ -1,5 +1,8 @@
 .git
 .gitignore
+.github
+docs
+*.md
 data
 .env
 服务器私密记忆.md
@@ -11,11 +14,11 @@ backend/server
 backend/collect
 frontend/node_modules
 frontend/dist
+scripts/tests
 backups
 *.db
 *.db-shm
 *.db-wal
 
-backend/backfill_concept
 backend/backfill_minutes
-backend/backfill_stock
+backend/native-kline-seal

@@ -66,6 +66,7 @@ export interface SystemStatus {
   market_status: 'pre_open' | 'open' | 'lunch_break' | 'closed'
   trading_day: boolean
   latest_trading_day: string
+  daily_close_as_of?: string
   event_research_as_of?: string
   uptime_seconds: number
   trading_calendar: {
@@ -172,81 +173,10 @@ export interface DailyArchiveManifest {
   revision_no?: number
 }
 
-export interface ArchiveRevision {
-  revision_id: string
-  trade_date: string
-  revision_no: number
-  previous_revision?: string
-  content_sha256: string
-  created_at: string
-}
-
-export interface DailyFeature {
-  revision_id: string
-  trade_date: string
-  rank_type: RankType
-  market: number
-  code: string
-  name: string
-  primary_industry_code?: string
-  signed_dark_activity: number
-  capital_intensity: number
-  control_coefficient: number
-  rank_percentile: number
-  turnover_percentile: number
-  dark_money_percentile: number
-  self_turnover_percentile_5?: number
-  self_turnover_percentile_10?: number
-  self_turnover_percentile_20?: number
-  self_turnover_percentile_60?: number
-  self_dark_money_percentile_5?: number
-  self_dark_money_percentile_10?: number
-  self_dark_money_percentile_20?: number
-  self_dark_money_percentile_60?: number
-  rank_change_1: number
-  consecutive_inflow_days: number
-  money_acceleration: number
-  curve_available: boolean
-  morning_dark_share: number
-  afternoon_dark_share: number
-  late_dark_share: number
-  max_inflow_minute_index: number
-  max_outflow_minute_index: number
-  tail_acceleration: number
-  max_dark_drawdown: number
-  intraday_reversal: boolean
-  price_money_divergence: boolean
-}
-
-export type FutureReturnLabel = components['schemas']['FutureReturnLabel']
-
 export interface QualityMeta {
   trade_date: string
   stock_archive: StockArchiveQuality
   archive_manifest: DailyArchiveManifest
-}
-
-export interface StockResearchPoint {
-  trade_date: string
-  snapshot_at: string
-  market: number
-  code: string
-  money_rank: number
-  dark_money: number
-  regular_money: number
-  main_money_inflow: number
-  open_price: number
-  high_price: number
-  low_price: number
-  close_price: number
-  volume: number
-  turnover: number
-  amplitude: number
-  change_pct: number
-  change_value: number
-  turnover_rate: number
-  money_available: boolean
-  kline_available: boolean
 }
 
 export interface CollectionRun {
@@ -292,30 +222,11 @@ export interface FocusDailyMetric {
   rank_available: boolean
 }
 
-export type FocusField = 'turnover' | 'turnover_rate' | 'change_pct' | 'control_coefficient' | 'dark_money' | 'regular_money' | 'main_money_inflow' | 'dark_activity' | 'dark_inflow_ratio' | 'rank' | 'close_price' | 'amplitude' | 'volume' | 'up_count' | 'flat_count' | 'down_count'
-export type FocusOperator = 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'between'
-export type FocusMatchMode = 'all' | 'any'
-
-export interface FocusCondition {
-  field: FocusField
-  operator: FocusOperator
-  value: number
-  max_value?: number
-}
-
-export interface FocusScanRequest {
-  as_of: string
-  consecutive_days: number
-  concept_match: FocusMatchMode
-  concept_conditions: FocusCondition[]
-  stock_match: FocusMatchMode
-  stock_conditions: FocusCondition[]
-  stock_scope: {
-    main_board_only: boolean
-    exclude_st: boolean
-    require_qualified_concepts: boolean
-  }
-}
+export type FocusCondition = components['schemas']['FocusCondition']
+export type FocusField = FocusCondition['field']
+export type FocusOperator = FocusCondition['operator']
+export type FocusScanRequest = components['schemas']['FocusScanRequest']
+export type FocusMatchMode = FocusScanRequest['concept_match']
 
 export interface FocusConceptRef {
   code: string

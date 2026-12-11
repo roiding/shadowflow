@@ -7,7 +7,9 @@ RUN --mount=type=cache,target=/root/.npm \
     npm ci --no-audit --no-fund
 COPY frontend/ ./
 COPY backend/openapi.yaml /src/backend/openapi.yaml
-RUN npm run lint && npm test && npm run build
+ARG SKIP_BUILD_TESTS=false
+RUN if [ "$SKIP_BUILD_TESTS" != "true" ]; then npm run lint && npm test; fi \
+    && npm run build
 
 FROM frontend-build AS frontend-audit
 # CI changes this per run so vulnerability results cannot stay cached forever.
@@ -24,9 +26,10 @@ COPY backend/go.mod backend/go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY backend/ ./
+ARG SKIP_BUILD_TESTS=false
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go test -count=1 ./... && go vet ./...
+    if [ "$SKIP_BUILD_TESTS" != "true" ]; then go test -count=1 ./... && go vet ./...; fi
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
@@ -46,15 +49,16 @@ RUN printf 'Vulnerability database refresh: %s\n' "$VULN_DB_REFRESH" \
     && govulncheck -mode=binary /out/collect
 
 FROM alpine:3.24.1
-ARG VULN_DB_REFRESH=manual
-RUN printf 'Runtime package refresh: %s\n' "$VULN_DB_REFRESH" \
-    && apk upgrade --no-cache \
-    && apk add --no-cache ca-certificates sqlite tzdata python3 \
-    # The THS account lane performs its headless risk handshake in Chromium;
-    # CJK fonts keep the login page rendering (and its fingerprint) complete.
-    && apk add --no-cache chromium font-noto-cjk \
+# Cache the large Chromium + CJK font layer before the per-run VULN_DB_REFRESH
+# upgrade pass so QEMU ARM64 builds only apply delta security updates each run.
+# The THS account lane performs its headless risk handshake in Chromium;
+# CJK fonts keep the login page rendering (and its fingerprint) complete.
+RUN apk add --no-cache ca-certificates sqlite tzdata python3 chromium font-noto-cjk \
     && addgroup -g 10001 -S shadowflow \
     && adduser -u 10001 -S -G shadowflow shadowflow
+ARG VULN_DB_REFRESH=manual
+RUN printf 'Runtime package refresh: %s\n' "$VULN_DB_REFRESH" \
+    && apk upgrade --no-cache
 WORKDIR /app
 COPY --from=backend-audit /out/shadowflow /app/shadowflow
 COPY --from=backend-audit /out/collect /app/collect

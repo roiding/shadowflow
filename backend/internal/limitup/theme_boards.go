@@ -277,9 +277,9 @@ func marketTypeForCode(code string) string {
 	switch {
 	case strings.HasPrefix(code, "300"), strings.HasPrefix(code, "301"):
 		return "GEM"
-	case strings.HasPrefix(code, "688"):
+	case strings.HasPrefix(code, "688"), strings.HasPrefix(code, "689"):
 		return "STAR"
-	case strings.HasPrefix(code, "4"), strings.HasPrefix(code, "8"):
+	case strings.HasPrefix(code, "4"), strings.HasPrefix(code, "8"), strings.HasPrefix(code, "92"):
 		return "NEW"
 	default:
 		return "HS"

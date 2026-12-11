@@ -1,24 +1,31 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, AlertTriangle, BarChart3, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Columns3, Crosshair, Download, Gauge, Info, LineChart, RefreshCw, RotateCcw, Search, Server, Table2, Wifi, WifiOff } from 'lucide-react'
+import { Activity, BarChart3, CalendarDays, Check, ChevronDown, Columns3, Crosshair, Download, Gauge, LineChart, RefreshCw, RotateCcw, Search, Server, Table2, Wifi, WifiOff } from 'lucide-react'
 import { api } from './api/client'
 import { UNAUTHORIZED_EVENT } from './auth'
 import { TokenGate } from './TokenGate'
 import { BoardCombobox } from './BoardCombobox'
+import { EmptyState, InlineNotice } from './components/Notice'
+import { Pagination } from './components/Pagination'
 import type { BoardQuoteMeta, BoardStockQuote, FocusResult, FocusScanRequest, RankRecord, RankType, SystemStatus } from './api/types'
 import { continuousMetricValues } from './continuousSeries'
 import { firstArchivedDayInRange, latestArchivedDay, shiftISODate } from './historyWindow'
 import { chartMetricValue, metricAvailable } from './chartMetrics'
 import { compareControlRanks, compareMonitorRecords, controlRankChangeDisplay, controlRate, derivedBoardTurnover } from './monitorRankings'
 import type { ControlRankChange, MonitorSortKey } from './monitorRankings'
-import { quoteRefreshInterval, refreshMonitorQueries } from './monitorRefresh'
+import { quoteRefreshInterval, refreshMonitorQueries, shouldRefreshMonitorOnVisible } from './monitorRefresh'
 import { compareConstituents, constituentLimitUpRate, constituentLimitUpSort, constituentSort, showConstituentDarkData } from './constituents'
 import type { ConstituentSortKey } from './constituents'
 import { matchesSearchText } from './pinyinSearch'
-import { FocusView } from './views/FocusView'
-import { QualityView } from './views/QualityView'
-import { LinkageView } from './views/LinkageView'
-import { LinkageQuickPanel } from './LinkageQuickPanel'
+import {
+  formatMoney,
+  formatNumber,
+  formatShanghaiTime,
+  getShanghaiDateString,
+  shanghaiDateTimeKey,
+  shanghaiTime,
+  signedClass,
+} from './utils/format'
 import {
   applyLinkageURL,
   buildViewSearchParams,
@@ -33,6 +40,19 @@ import {
   type LinkageSourceView,
 } from './linkageNavigation'
 
+const LazyFocusView = lazy(() =>
+  import('./views/FocusView').then((module) => ({ default: module.FocusView })),
+)
+const LazyQualityView = lazy(() =>
+  import('./views/QualityView').then((module) => ({ default: module.QualityView })),
+)
+const LazyLinkageView = lazy(() =>
+  import('./views/LinkageView').then((module) => ({ default: module.LinkageView })),
+)
+const LazyLinkageQuickPanel = lazy(() =>
+  import('./LinkageQuickPanel').then((module) => ({ default: module.LinkageQuickPanel })),
+)
+
 type BoardType = Exclude<RankType, 'stock'>
 type View = 'monitor' | 'focus' | 'linkage' | 'history' | 'stocks' | 'quality'
 type Metric = 'dark_money' | 'regular_money' | 'main_money_inflow' | 'dark_activity' | 'dark_inflow_ratio' | 'change_pct' | 'rank' | 'up_count'
@@ -41,6 +61,16 @@ type SortState<Key extends string> = { key: Key; direction: SortDirection }
 type ColumnOption<Key extends string> = { key: Key; label: string; className?: string }
 type MonitorColumnKey = Exclude<MonitorSortKey, 'control_rank_change'>
 type StockColumnKey = keyof RankRecord | 'control_rate'
+type AppScrollState = {
+  scrollY?: number
+  scrollToConstituents?: boolean
+  monitorPage?: number
+  constituentPage?: number
+  focusScrollY?: number
+  stockDate?: string
+  stockPage?: number
+  stockQuery?: string
+}
 
 const MONITOR_PAGE_SIZE = 25
 const CONSTITUENT_PAGE_SIZE = 25
@@ -95,32 +125,6 @@ const DEFAULT_FOCUS_REQUEST: FocusScanRequest = {
   stock_scope: { main_board_only: true, exclude_st: true, require_qualified_concepts: true },
 }
 
-function localDate(date = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date)
-  return `${parts.find((p) => p.type === 'year')?.value}-${parts.find((p) => p.type === 'month')?.value}-${parts.find((p) => p.type === 'day')?.value}`
-}
-
-function formatTime(value?: string) {
-  if (!value) return '--'
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? (value.slice(11, 16) || '--') : date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' })
-}
-
-function shanghaiDateTimeKey(value: string) {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value.slice(0, 16).replace(' ', 'T')
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: false,
-  }).formatToParts(date)
-  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? ''
-  return `${part('year')}-${part('month')}-${part('day')}T${part('hour')}:${part('minute')}`
-}
-
-function shanghaiTime(value: string) {
-  return shanghaiDateTimeKey(value).slice(11, 16)
-}
-
 // Interval detection must use the Shanghai wall clock, not the browser's
 // local minutes, and an unparseable timestamp (NaN) must not masquerade as
 // one-minute evidence — that would stretch an archived 48-point series over
@@ -132,19 +136,6 @@ function isFiveMinuteSeries(series: RankRecord[]) {
   })
 }
 
-function formatNumber(value: number, digits = 0) {
-  if (!Number.isFinite(value)) return '--'
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: digits, minimumFractionDigits: digits }).format(value)
-}
-
-function formatMoney(value: number) {
-  if (!Number.isFinite(value)) return '--'
-  const abs = Math.abs(value)
-  const unit = abs >= 100000000 ? '亿' : abs >= 10000 ? '万' : ''
-  const divisor = unit === '亿' ? 100000000 : unit === '万' ? 10000 : 1
-  return `${value < 0 ? '-' : ''}${formatNumber(abs / divisor, unit ? 2 : 0)}${unit}`
-}
-
 function formatLimitUpRate(value: number | null) {
   return value === null ? '--' : `${formatNumber(value * 100, 1)}%`
 }
@@ -152,8 +143,6 @@ function formatLimitUpRate(value: number | null) {
 function metricValue(record: RankRecord, metric: Metric) {
   return record[metric]
 }
-
-function signedClass(value: number) { return value > 0 ? 'positive' : value < 0 ? 'negative' : 'neutral' }
 
 function jitterInterval(base: number) {
   const factor = base * 0.2
@@ -245,12 +234,17 @@ function App() {
   const [linkageContext, setLinkageContext] = useState<LinkageContext>(initialState.linkageContext)
   const [linkageSourceView, setLinkageSourceView] = useState<LinkageSourceView | null>(initialState.sourceView)
   const [quickTarget, setQuickTarget] = useState<LinkageQuickTarget | null>(null)
+  const [quickPanelMounted, setQuickPanelMounted] = useState(false)
   const [monitorMounted, setMonitorMounted] = useState(initialState.view === 'monitor')
   const [focusMounted, setFocusMounted] = useState(initialState.view === 'focus')
   const quickReturnFocusRef = useRef<HTMLElement | null>(null)
   const [sourcePages, setSourcePages] = useState({ monitor: 1, constituent: 1 })
   const sourcePagesRef = useRef(sourcePages)
   const focusScrollRef = useRef(0)
+  const lastMonitorRefreshRef = useRef(0)
+  const stockDateTouchedRef = useRef(false)
+  const qualityDateTouchedRef = useRef(false)
+  const focusDateTouchedRef = useRef(false)
   const [boardType, setBoardType] = useState<BoardType>('industry')
   const [selectedCodes, setSelectedCodes] = useState<Record<BoardType, string>>({ industry: '', concept: '' })
   const selectedCode = selectedCodes[boardType]
@@ -279,6 +273,12 @@ function App() {
   }, [sourcePages])
 
   useEffect(() => {
+    if (quickTarget) {
+      setQuickPanelMounted(true)
+    }
+  }, [quickTarget])
+
+  useEffect(() => {
     if (view === 'monitor') {
       setMonitorMounted(true)
     }
@@ -303,6 +303,11 @@ function App() {
   const statusQuery = useQuery({ queryKey: ['system-status'], queryFn: async ({ signal }) => (await api.status(signal)).data as SystemStatus, enabled: !authRequired })
   const latestTradingDay = statusQuery.data?.latest_trading_day ?? ''
   const rankQuery = useQuery({ queryKey: ['latest', boardType], queryFn: async ({ signal }) => { const started = performance.now(); const result = await api.latest(boardType, signal); return { records: result.data ?? [], previousDate: result.meta?.previous_trade_date ?? '', requestMs: Math.round(performance.now() - started) } }, enabled: !authRequired })
+  useEffect(() => {
+    if (rankQuery.dataUpdatedAt > lastMonitorRefreshRef.current) {
+      lastMonitorRefreshRef.current = rankQuery.dataUpdatedAt
+    }
+  }, [rankQuery.dataUpdatedAt])
   const records = useMemo(() => rankQuery.data?.records ?? [], [rankQuery.data?.records])
   const selected = records.find((item) => item.code === selectedCode) ?? records[0]
   const selectedId = selected?.code ?? ''
@@ -331,12 +336,14 @@ function App() {
     refetchInterval: (query) => quoteRefreshInterval(query.state.data?.meta, query.state.status === 'error'),
     refetchIntervalInBackground: false,
   })
-  const historyToday = localDate()
+  const historyToday = getShanghaiDateString()
   const historyArchiveStart = shiftISODate(historyToday, -365)
   const historyArchiveDaysQuery = useQuery({
     queryKey: ['history-archive-days', historyArchiveStart, historyToday],
     queryFn: async ({ signal }) => (await api.tradingDays(historyArchiveStart, historyToday, signal)).data ?? [],
-    enabled: !authRequired && view === 'history',
+    enabled:
+      !authRequired &&
+      (view === 'history' || view === 'stocks' || view === 'focus' || view === 'quality'),
     staleTime: 5 * 60_000,
   })
   const historyArchiveDays = useMemo(() => historyArchiveDaysQuery.data ?? [], [historyArchiveDaysQuery.data])
@@ -375,25 +382,51 @@ function App() {
   useEffect(() => {
     if (authRequired || refreshInterval === false || view !== 'monitor') return
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refreshMonitorQueries(queryClient)
+      if (document.visibilityState === 'visible') {
+        lastMonitorRefreshRef.current = Date.now()
+        void refreshMonitorQueries(queryClient, false, 'active')
+      }
     }, refreshInterval)
     return () => window.clearInterval(timer)
   }, [authRequired, refreshInterval, queryClient, view])
 
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === 'visible' && !authRequired && view === 'monitor') void refreshMonitorQueries(queryClient)
+      if (
+        document.visibilityState === 'visible' &&
+        !authRequired &&
+        view === 'monitor' &&
+        shouldRefreshMonitorOnVisible(lastMonitorRefreshRef.current)
+      ) {
+        lastMonitorRefreshRef.current = Date.now()
+        void refreshMonitorQueries(queryClient, false, 'active')
+      }
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
   }, [queryClient, authRequired, view])
 
+  const preferredCompletedCloseDay = useMemo(() => {
+    const status = statusQuery.data
+    const explicitCloseAsOf = (status as { daily_close_as_of?: string } | undefined)?.daily_close_as_of
+    if (explicitCloseAsOf) return explicitCloseAsOf
+    if (latestArchivedHistoryDay) return latestArchivedHistoryDay
+    if (status?.trading_day && status.market_status !== 'closed') {
+      return status.event_research_as_of || previousDate || latestTradingDay
+    }
+    return latestTradingDay
+  }, [statusQuery.data, latestArchivedHistoryDay, previousDate, latestTradingDay])
+
   useEffect(() => {
-    if (!latestTradingDay) return
-    setStockDate((current) => current || latestTradingDay)
-    setQualityDate((current) => current || latestTradingDay)
-    setFocusRequest((current) => current.as_of ? current : { ...current, as_of: latestTradingDay })
-  }, [latestTradingDay])
+    if (!preferredCompletedCloseDay) return
+    setStockDate((current) => (!stockDateTouchedRef.current || !current ? preferredCompletedCloseDay : current))
+    setQualityDate((current) => (!qualityDateTouchedRef.current || !current ? preferredCompletedCloseDay : current))
+    setFocusRequest((current) =>
+      !focusDateTouchedRef.current || !current.as_of
+        ? { ...current, as_of: preferredCompletedCloseDay }
+        : current,
+    )
+  }, [preferredCompletedCloseDay])
 
   useEffect(() => {
     if (!latestArchivedHistoryDay || historyDate) return
@@ -461,7 +494,7 @@ function App() {
       }
       setLinkageSourceView(isLinkageSourceView(source) ? source : null)
       setQuickTarget(null)
-      const appScroll = window.history.state?.appScroll
+      const appScroll = window.history.state?.appScroll as AppScrollState | undefined
       if (appScroll) {
         if (nextView === 'monitor') {
           setSourcePages({
@@ -469,10 +502,31 @@ function App() {
             constituent: appScroll.constituentPage ?? 1,
           })
           window.requestAnimationFrame(() => {
-            document.querySelector('.constituent-panel')?.scrollIntoView({ block: 'start' })
+            if (appScroll.scrollToConstituents) {
+              document.querySelector('.constituent-panel')?.scrollIntoView({ block: 'start' })
+            } else {
+              window.scrollTo({ top: appScroll.scrollY ?? 0 })
+            }
           })
         } else if (nextView === 'focus') {
-          window.requestAnimationFrame(() => window.scrollTo({ top: appScroll.focusScrollY ?? 0 }))
+          window.requestAnimationFrame(() =>
+            window.scrollTo({ top: appScroll.focusScrollY ?? appScroll.scrollY ?? 0 }),
+          )
+        } else if (nextView === 'stocks') {
+          if (appScroll.stockDate) {
+            stockDateTouchedRef.current = true
+            setStockDate(appScroll.stockDate)
+          }
+          if (appScroll.stockQuery !== undefined) {
+            setStockQuery(appScroll.stockQuery)
+            setDebouncedStockQuery(appScroll.stockQuery.trim())
+          }
+          if (appScroll.stockPage) {
+            setStockPage(appScroll.stockPage)
+          }
+          window.requestAnimationFrame(() => window.scrollTo({ top: appScroll.scrollY ?? 0 }))
+        } else {
+          window.requestAnimationFrame(() => window.scrollTo({ top: appScroll.scrollY ?? 0 }))
         }
       }
     }
@@ -486,7 +540,9 @@ function App() {
       context?: LinkageContext
       source?: LinkageSourceView | null
       replace?: boolean
-      appScroll?: { monitorPage?: number; constituentPage?: number; focusScrollY?: number }
+      appScroll?: AppScrollState
+      outgoingScroll?: AppScrollState
+      fromInAppSource?: boolean
     },
   ) => {
     if (view === 'focus') {
@@ -498,20 +554,29 @@ function App() {
       : options.source
     const params = buildViewSearchParams(nextView, nextContext, nextSource)
     const method = options?.replace ? 'replaceState' : 'pushState'
-    const currentScroll = {
+    const currentScroll: AppScrollState = {
+      scrollY: window.scrollY,
+      scrollToConstituents: false,
       monitorPage: sourcePagesRef.current.monitor,
       constituentPage: sourcePagesRef.current.constituent,
       focusScrollY: view === 'focus' ? window.scrollY : focusScrollRef.current,
+      stockDate,
+      stockPage,
+      stockQuery,
     }
     if (nextView !== view) {
       window.history.replaceState(
-        { ...window.history.state, appScroll: currentScroll },
+        { ...window.history.state, view, appScroll: options?.outgoingScroll ?? currentScroll },
         '',
         window.location.href,
       )
     }
     window.history[method](
-      { view: nextView, appScroll: options?.appScroll ?? currentScroll },
+      {
+        view: nextView,
+        fromInAppSource: options?.fromInAppSource ?? false,
+        appScroll: options?.appScroll ?? { ...currentScroll, scrollY: 0, scrollToConstituents: false },
+      },
       '',
       `${window.location.pathname}?${params.toString()}`,
     )
@@ -532,13 +597,21 @@ function App() {
       navigateToView('monitor')
       return
     }
-    const appScroll = {
+    if (window.history.state?.fromInAppSource === true && window.history.length > 1) {
+      window.history.back()
+      return
+    }
+    const appScroll: AppScrollState = {
       monitorPage: sourcePagesRef.current.monitor,
       constituentPage: sourcePagesRef.current.constituent,
       focusScrollY: focusScrollRef.current,
+      stockDate,
+      stockPage,
+      stockQuery,
     }
     navigateToView(sourceView, {
       source: null,
+      replace: true,
       appScroll,
     })
     if (sourceView === 'monitor') {
@@ -546,7 +619,7 @@ function App() {
         document.querySelector('.constituent-panel')?.scrollIntoView({ block: 'start' })
       })
     } else if (sourceView === 'focus') {
-      window.requestAnimationFrame(() => window.scrollTo({ top: appScroll.focusScrollY }))
+      window.requestAnimationFrame(() => window.scrollTo({ top: appScroll.focusScrollY ?? 0 }))
     }
   }
 
@@ -566,9 +639,14 @@ function App() {
   }, [historyRanksQuery.data, historyStartDate, historyStartRanksQuery.data, historyCode])
 
   useEffect(() => {
-    const timer = window.setTimeout(() => { setDebouncedStockQuery(stockQuery.trim()); setStockPage(1) }, 300)
+    const trimmed = stockQuery.trim()
+    if (trimmed === debouncedStockQuery) return
+    const timer = window.setTimeout(() => {
+      setDebouncedStockQuery(trimmed)
+      setStockPage(1)
+    }, 300)
     return () => window.clearTimeout(timer)
-  }, [stockQuery])
+  }, [stockQuery, debouncedStockQuery])
 
   const visibleRecords = useMemo(() => {
     const normalized = query.trim().toLowerCase()
@@ -577,7 +655,12 @@ function App() {
   }, [records, query, sort, rankChanges])
 
   const onSort = (key: MonitorSortKey) => setSort((current) => ({ key, direction: current.key === key ? (current.direction === 'asc' ? 'desc' : 'asc') : key === 'control_rate' ? 'desc' : 'asc' }))
-  const refreshAll = () => { if (!authRequired) void refreshMonitorQueries(queryClient, true) }
+  const refreshAll = () => {
+    if (!authRequired) {
+      lastMonitorRefreshRef.current = Date.now()
+      void refreshMonitorQueries(queryClient, true, 'active')
+    }
+  }
   const setSelectedCode = (code: string) => {
     setSelectedCodes((current) => ({ ...current, [boardType]: code }))
     // Clicking the already-selected row does not change the query key. It is
@@ -615,14 +698,22 @@ function App() {
   }
   const openFullLinkage = (nextContext: LinkageContext, source: LinkageSourceView) => {
     setQuickTarget(null)
+    const sourceScroll: AppScrollState = {
+      scrollY: window.scrollY,
+      scrollToConstituents: source === 'monitor',
+      monitorPage: sourcePagesRef.current.monitor,
+      constituentPage: sourcePagesRef.current.constituent,
+      focusScrollY: focusScrollRef.current,
+      stockDate,
+      stockPage,
+      stockQuery,
+    }
     navigateToView('linkage', {
       context: nextContext,
       source,
-      appScroll: {
-        monitorPage: sourcePagesRef.current.monitor,
-        constituentPage: sourcePagesRef.current.constituent,
-        focusScrollY: focusScrollRef.current,
-      },
+      fromInAppSource: true,
+      outgoingScroll: sourceScroll,
+      appScroll: { ...sourceScroll, scrollY: 0, scrollToConstituents: false },
     })
   }
 
@@ -635,7 +726,7 @@ function App() {
       <div className="brand-lockup"><div className="brand-mark"><Activity size={18} /></div><div><strong>ShadowFlow 暗流</strong><span>板块资金监控台</span></div></div>
       <div className="topbar-actions">
         <MarketStatus status={statusQuery.data} />
-        <div className={`live-chip ${staleSnapshot ? 'stale' : ''}`}><span className={`live-dot ${rankQuery.isFetching ? 'is-fetching' : ''}`} />{records.length ? `${nonTradingToday ? '最近交易日' : staleSnapshot ? '最近可用' : '最新'} ${(nonTradingToday || staleSnapshot) ? `${monitorDate} ` : ''}${formatTime(records[0].snapshot_at)}` : '等待数据'}</div>
+        <div className={`live-chip ${staleSnapshot ? 'stale' : ''}`}><span className={`live-dot ${rankQuery.isFetching ? 'is-fetching' : ''}`} />{records.length ? `${nonTradingToday ? '最近交易日' : staleSnapshot ? '最近可用' : '最新'} ${(nonTradingToday || staleSnapshot) ? `${monitorDate} ` : ''}${formatShanghaiTime(records[0].snapshot_at)}` : '等待数据'}</div>
         <label className="refresh-control"><RefreshCw size={14} /><select value={refreshSeconds} onChange={(event) => setRefreshSeconds(Number(event.target.value))}><option value={30}>30 秒</option><option value={60}>60 秒</option><option value={300}>5 分钟</option></select></label>
         <button className={`icon-button ${autoRefresh ? 'active' : ''}`} title="切换自动刷新" onClick={() => setAutoRefresh((value) => !value)}>{autoRefresh ? <Wifi size={17} /> : <WifiOff size={17} />}</button>
         <button className="icon-button" title="立即刷新" onClick={refreshAll} disabled={rankQuery.isFetching}><RefreshCw size={17} className={rankQuery.isFetching ? 'spin' : ''} /></button>
@@ -658,25 +749,39 @@ function App() {
       )}
       {focusMounted && (
         <div hidden={view !== 'focus'}>
-          <FocusView request={focusRequest} onScan={(value) => { setFocusRequest(value); focusScan.mutate(value) }} result={focusScan.data} loading={focusScan.isPending} error={focusScan.error} linkageAsOf={focusLinkageAsOf} onQuickLinkage={(stock, event) => openQuickLinkage(stock, 'focus', event)} />
+          <Suspense fallback={<div className="loading-block">正在加载动态筛选…</div>}>
+            <LazyFocusView request={focusRequest} onScan={(value) => { focusDateTouchedRef.current = true; setFocusRequest(value); focusScan.mutate(value) }} result={focusScan.data} loading={focusScan.isPending} error={focusScan.error} linkageAsOf={focusLinkageAsOf} onQuickLinkage={(stock, event) => openQuickLinkage(stock, 'focus', event)} />
+          </Suspense>
         </div>
       )}
-      {view === 'linkage' && <LinkageView authRequired={authRequired} context={linkageContext} onContextChange={setLinkageContext} onBackToSource={linkageSourceView ? returnToSourcePage : undefined} onOpenQuality={() => { if (linkageContext.asOf) { setQualityDate(linkageContext.asOf); setQualityScope(linkageContext.scope); } navigateToView('quality', { source: linkageSourceView }); }} />}
+      {view === 'linkage' && (
+        <Suspense fallback={<div className="loading-block">正在加载股票联动…</div>}>
+          <LazyLinkageView authRequired={authRequired} context={linkageContext} onContextChange={setLinkageContext} onBackToSource={linkageSourceView ? returnToSourcePage : undefined} onOpenQuality={() => { if (linkageContext.asOf) { qualityDateTouchedRef.current = true; setQualityDate(linkageContext.asOf); setQualityScope(linkageContext.scope); } navigateToView('quality', { source: linkageSourceView }); }} />
+        </Suspense>
+      )}
       {view === 'history' && <HistoryView boardType={boardType} setBoardType={setBoardType} selected={historicalSelected} historyRanks={historyRanksQuery.data ?? []} historyCode={historyCode} setHistoryCode={setHistoryCode} historyDate={historyDate} setHistoryDate={setHistoryDate} historyAt={historyAt} setHistoryAt={setHistoryAt} metric={metric} setMetric={setMetric} secondaryMetric={secondaryMetric} setSecondaryMetric={setSecondaryMetric} series={trendQuery.data ?? []} loading={trendQuery.isLoading || historyRanksQuery.isLoading || historyArchiveDaysQuery.isLoading} error={trendQuery.error ?? historyRanksQuery.error ?? historyArchiveDaysQuery.error} from={historyFrom} setFrom={setHistoryFrom} to={historyDate} historyDays={historyArchiveDays} latestHistoryDay={latestArchivedHistoryDay} historyDaysLoading={historyArchiveDaysQuery.isLoading} />}
-      {view === 'stocks' && <StockView date={stockDate} setDate={(value) => { setStockDate(value); setStockPage(1) }} records={stockRecords} total={stockMeta?.total ?? 0} query={stockQuery} setQuery={setStockQuery} sort={stockSort} onSort={onStockSort} page={stockPage} pages={stockMeta?.pages ?? 0} setPage={setStockPage} loading={stocksQuery.isLoading || stocksQuery.isFetching} error={stocksQuery.error} linkageAsOf={stockLinkageAsOf} onQuickLinkage={(stock, event) => openQuickLinkage(stock, 'stocks', event)} />}
-      {view === 'quality' && <QualityView date={qualityDate} setDate={setQualityDate} limitUpScope={qualityScope} setLimitUpScope={setQualityScope} quality={(qualityQuery.data?.data ?? []).filter((item): item is NonNullable<typeof item> & { rank_type: BoardType } => item.rank_type !== 'stock')} stockQuality={qualityQuery.data?.meta?.stock_archive} manifest={qualityQuery.data?.meta?.archive_manifest} runs={runsQuery.data ?? []} loading={qualityQuery.isLoading || runsQuery.isLoading} error={qualityQuery.error ?? runsQuery.error} />}
+      {view === 'stocks' && <StockView date={stockDate} setDate={(value) => { stockDateTouchedRef.current = true; setStockDate(value); setStockPage(1) }} records={stockRecords} total={stockMeta?.total ?? 0} query={stockQuery} setQuery={setStockQuery} sort={stockSort} onSort={onStockSort} page={stockPage} pages={stockMeta?.pages ?? 0} setPage={setStockPage} loading={stocksQuery.isLoading || stocksQuery.isFetching} error={stocksQuery.error} linkageAsOf={stockLinkageAsOf} onQuickLinkage={(stock, event) => openQuickLinkage(stock, 'stocks', event)} />}
+      {view === 'quality' && (
+        <Suspense fallback={<div className="loading-block">正在加载采集质量…</div>}>
+          <LazyQualityView date={qualityDate} setDate={(value) => { qualityDateTouchedRef.current = true; setQualityDate(value) }} limitUpScope={qualityScope} setLimitUpScope={setQualityScope} quality={(qualityQuery.data?.data ?? []).filter((item): item is NonNullable<typeof item> & { rank_type: BoardType } => item.rank_type !== 'stock')} stockQuality={qualityQuery.data?.meta?.stock_archive} manifest={qualityQuery.data?.meta?.archive_manifest} runs={runsQuery.data ?? []} loading={qualityQuery.isLoading || runsQuery.isLoading} error={qualityQuery.error ?? runsQuery.error} />
+        </Suspense>
+      )}
     </main>
-    <LinkageQuickPanel
-      authRequired={authRequired}
-      target={quickTarget ?? { code: '', name: '', asOf: '', source: 'monitor' }}
-      open={Boolean(quickTarget)}
-      onClose={closeQuickLinkage}
-      onOpenFull={(nextContext) => {
-        if (quickTarget) {
-          openFullLinkage(nextContext, quickTarget.source)
-        }
-      }}
-    />
+    {quickPanelMounted && (
+      <Suspense fallback={null}>
+        <LazyLinkageQuickPanel
+          authRequired={authRequired}
+          target={quickTarget ?? { code: '', name: '', asOf: '', source: 'monitor' }}
+          open={Boolean(quickTarget)}
+          onClose={closeQuickLinkage}
+          onOpenFull={(nextContext) => {
+            if (quickTarget) {
+              openFullLinkage(nextContext, quickTarget.source)
+            }
+          }}
+        />
+      </Suspense>
+    )}
   </div>
 }
 
@@ -756,7 +861,7 @@ function MonitorView(props: MonitorProps) {
       <div className="table-footer"><span><Check size={14} />全量{BOARD_LABELS[boardType]}榜</span><span>{requestMs !== undefined ? `${requestMs} ms · ` : ''}筛选后 {records.length} 条</span></div>
     </section>
     <section className={`trend-panel panel-section ${mobilePane === 'ranks' ? 'mobile-hidden' : ''}`}>
-	  <div className="section-heading trend-heading"><div><p className="eyebrow">分钟序列</p><h2>{selected?.name ?? '选择一个板块'}</h2><span className="subline">{selected ? `${selected.code} · ${BOARD_LABELS[boardType]} · ${tradeDate} 采集至 ${formatTime(series.at(-1)?.snapshot_at ?? selected.snapshot_at)}${series.at(-1) && shanghaiTime(series.at(-1)!.snapshot_at) === '15:00' ? '（日终快照）' : ''}` : '点击左侧榜单查看当日连续序列'}</span></div><ExportLink href={selected ? api.exportURL(boardType, selected.code, tradeDate, tradeDate) : undefined} title="导出研究数据"><Download size={15} />导出</ExportLink></div>
+	  <div className="section-heading trend-heading"><div><p className="eyebrow">分钟序列</p><h2>{selected?.name ?? '选择一个板块'}</h2><span className="subline">{selected ? `${selected.code} · ${BOARD_LABELS[boardType]} · ${tradeDate} 采集至 ${formatShanghaiTime(series.at(-1)?.snapshot_at ?? selected.snapshot_at)}${series.at(-1) && shanghaiTime(series.at(-1)!.snapshot_at) === '15:00' ? '（日终快照）' : ''}` : '点击左侧榜单查看当日连续序列'}</span></div><ExportLink href={selected ? api.exportURL(boardType, selected.code, tradeDate, tradeDate) : undefined} title="导出研究数据"><Download size={15} />导出</ExportLink></div>
       <MetricToolbar metric={metric} setMetric={setMetric} secondaryMetric={secondaryMetric} setSecondaryMetric={setSecondaryMetric} />
       {seriesError && <InlineNotice kind="error" text="分钟序列读取失败，请稍后重试。" />}
 	      <Chart series={series} metric={metric} secondaryMetric={secondaryMetric} loading={loading} emptyLabel={seriesError ? '分钟序列读取失败' : '选择板块后加载分钟数据'} />
@@ -828,7 +933,7 @@ function ConstituentPanel({ board, boardType, tradeDate, stocks, loading, error,
   const quoteTime = stocks.find((stock) => stock.quote_available && stock.quote_time)?.quote_time
   const quoteReady = Boolean(quoteMeta?.quote_available && stocks.some((stock) => stock.quote_available))
   const quoteRefreshing = quoteRefreshInterval(quoteMeta, Boolean(error)) !== false
-  const badgeLabel = quoteRefreshing ? '行情更新中…' : quoteReady && darkReady ? '盘后 · 暗盘榜 + 行情' : darkReady ? '盘后 · 暗盘榜已关联' : quoteReady ? `行情 ${quoteTime ? formatTime(quoteTime) : '已更新'}` : '仅成分关系'
+  const badgeLabel = quoteRefreshing ? '行情更新中…' : quoteReady && darkReady ? '盘后 · 暗盘榜 + 行情' : darkReady ? '盘后 · 暗盘榜已关联' : quoteReady ? `行情 ${quoteTime ? formatShanghaiTime(quoteTime) : '已更新'}` : '仅成分关系'
   const moneyNotice = status?.market_status === 'closed' ? '盘后个股资金数据尚未采集，暂仅显示行情。'
     : status?.market_status === 'pre_open' ? '盘前仅展示行情；个股暗盘及资金字段在盘后采集完成后显示。'
       : '盘中仅展示实时行情；个股暗盘及资金字段在盘后采集完成后显示。'
@@ -903,14 +1008,6 @@ function ConstituentPanel({ board, boardType, tradeDate, stocks, loading, error,
 function SortHead<Key extends string>({ label, sortKey, sort, onSort, className }: { label: string; sortKey: Key; sort: SortState<Key>; onSort: (key: Key) => void; className?: string }) {
   const active = sort.key === sortKey
   return <th className={className} aria-sort={active ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}><button className={`sort-button ${active ? 'active' : ''}`} onClick={() => onSort(sortKey)}>{label}<ChevronDown size={13} className={active && sort.direction === 'asc' ? 'flipped' : ''} /></button></th>
-}
-
-function Pagination({ page, pages, setPage, compact = false }: { page: number; pages: number; setPage: (value: number) => void; compact?: boolean }) {
-  return <nav className={`pagination ${compact ? 'compact' : ''}`} aria-label="分页">
-    <button type="button" title="上一页" aria-label="上一页" disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={15} /></button>
-    <span>第 {page} / {pages} 页</span>
-    <button type="button" title="下一页" aria-label="下一页" disabled={page >= pages} onClick={() => setPage(page + 1)}><ChevronRight size={15} /></button>
-  </nav>
 }
 
 function MetricToolbar({ metric, setMetric, secondaryMetric, setSecondaryMetric, metrics = METRICS }: { metric: Metric; setMetric: (value: Metric) => void; secondaryMetric: Metric | 'none'; setSecondaryMetric: (value: Metric | 'none') => void; metrics?: Metric[] }) {
@@ -1091,8 +1188,5 @@ function ExportLink({ href, title, children }: { href?: string; title?: string; 
     </a>
   )
 }
-
-function InlineNotice({ kind, text }: { kind: 'error' | 'info' | 'warning'; text: string }) { return <div className={`inline-notice ${kind}`}>{kind === 'info' ? <Info size={15} /> : <AlertTriangle size={15} />}{text}</div> }
-function EmptyState({ icon, title, detail }: { icon: React.ReactNode; title: string; detail: string }) { return <div className="empty-state">{icon}<strong>{title}</strong><span>{detail}</span></div> }
 
 export default App

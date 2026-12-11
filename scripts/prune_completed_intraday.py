@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from storage_common import distinct_paths, read_only, storage_lock
+from storage_common import distinct_paths, read_only, shanghai_day_utc_bounds, storage_lock
 
 
 ZONE = timezone(timedelta(hours=8))
@@ -24,7 +24,9 @@ def board_archive_complete(main, day, kind):
     quality = main.execute("""SELECT expected_research,collected_research,expected_daily_close,collected_daily_close,
       missing_research_json,missing_daily_close_json FROM research_quality WHERE trade_date=? AND rank_type=?""",
                            (day, kind)).fetchone()
-    if not quality or tuple(quality[:4]) != (48, 48, 1, 1) or json.loads(quality[4]) or (quality[5] and json.loads(quality[5])):
+    if (not quality or tuple(quality[:4]) != (48, 48, 1, 1)
+            or json.loads(quality[4])
+            or (quality[5] not in (None, "", "[]", "null") and json.loads(quality[5]))):
         return False
     closes = main.execute("""SELECT market,code,money_available FROM rank_snapshot
       WHERE trade_date=? AND snapshot_kind='daily_close' AND rank_type=?""", (day, kind)).fetchall()
@@ -54,26 +56,29 @@ def board_archive_complete(main, day, kind):
 
 
 def counts(db, day, kind):
+    start_utc, end_utc = shanghai_day_utc_bounds(day)
     return {"work_rows": db.execute("SELECT count(*) FROM rank_intraday_work WHERE trade_date=? AND rank_type=?", (day, kind)).fetchone()[0],
             "raw_rows": db.execute("""SELECT count(*) FROM raw_response WHERE snapshot_kind='research_5m'
-              AND rank_type=? AND date(snapshot_at,'+8 hours')=?""", (kind, day)).fetchone()[0]}
+              AND snapshot_at>=? AND snapshot_at<? AND rank_type=?""", (start_utc, end_utc, kind)).fetchone()[0]}
 
 
 def candidate_dates(main, cold, before):
+    before_start_utc, _ = shanghai_day_utc_bounds(before)
     days = set()
     for db in (main, cold):
         if db is None:
             continue
         days.update(row[0] for row in db.execute("SELECT DISTINCT trade_date FROM rank_intraday_work WHERE trade_date<?", (before,)))
         days.update(row[0] for row in db.execute("""SELECT DISTINCT date(snapshot_at,'+8 hours') FROM raw_response
-          WHERE snapshot_kind='research_5m' AND rank_type IN ('industry','concept') AND date(snapshot_at,'+8 hours')<?""", (before,)))
+          WHERE snapshot_kind='research_5m' AND snapshot_at<? AND rank_type IN ('industry','concept')""", (before_start_utc,)))
     return sorted(days)
 
 
 def remove_rows(db, day, kind):
+    start_utc, end_utc = shanghai_day_utc_bounds(day)
     work = db.execute("DELETE FROM rank_intraday_work WHERE trade_date=? AND rank_type=?", (day, kind)).rowcount
     raw = db.execute("""DELETE FROM raw_response WHERE snapshot_kind='research_5m'
-      AND rank_type=? AND date(snapshot_at,'+8 hours')=?""", (kind, day)).rowcount
+      AND snapshot_at>=? AND snapshot_at<? AND rank_type=?""", (start_utc, end_utc, kind)).rowcount
     return {"work_rows": work, "raw_rows": raw}
 
 
@@ -133,8 +138,9 @@ def prune(main_path, cold_path, before, *, apply=False):
                     if apply:
                         print(json.dumps({"pruned": part}, ensure_ascii=False), flush=True)
                 if apply and cold and cold.execute("SELECT 1 FROM sqlite_schema WHERE name='cold_archive_day'").fetchone():
+                    day_start_utc, day_end_utc = shanghai_day_utc_bounds(day)
                     if (cold.execute("SELECT count(*) FROM rank_intraday_work WHERE trade_date=?", (day,)).fetchone()[0] == 0
-                            and cold.execute("SELECT count(*) FROM raw_response WHERE snapshot_kind='research_5m' AND date(snapshot_at,'+8 hours')=?", (day,)).fetchone()[0] == 0):
+                            and cold.execute("SELECT count(*) FROM raw_response WHERE snapshot_kind='research_5m' AND snapshot_at>=? AND snapshot_at<?", (day_start_utc, day_end_utc)).fetchone()[0] == 0):
                         cold.execute("DELETE FROM cold_archive_day WHERE trade_date=?", (day,))
                         cold.commit()
             if apply:

@@ -73,7 +73,7 @@ func (store *Store) readThemeProfiles(
 			args = append(args, code)
 		}
 	}
-	rows, err := store.reader.QueryContext(ctx, `SELECT stock_code,MAX(stock_name),tab_name,MAX(tab_name),
+	rows, err := store.readDB().QueryContext(ctx, `SELECT stock_code,MAX(stock_name),tab_name,MAX(tab_name),
 COUNT(*),SUM(CASE WHEN trade_date>=? THEN 1 ELSE 0 END),MIN(trade_date),MAX(trade_date)
 FROM ths_theme_tab_stock
 WHERE source=? AND scope=? AND usable=1`+dateFilter+where+`
@@ -132,7 +132,7 @@ ORDER BY stock_code,tab_name,MAX(trade_date) DESC`, args...)
 			labelArgs = append(labelArgs, code)
 		}
 	}
-	labelRows, err := store.reader.QueryContext(ctx, `SELECT stock_code,COUNT(DISTINCT trade_date)
+	labelRows, err := store.readDB().QueryContext(ctx, `SELECT stock_code,COUNT(DISTINCT trade_date)
 FROM ths_theme_tab_stock
 WHERE source=? AND scope=? AND usable=1`+labelDateFilter+labelWhere+`
 GROUP BY stock_code`, labelArgs...)
@@ -184,7 +184,7 @@ func (store *Store) ReadThemeCooccurrences(
 	if _, _, err := validateThemeWindow(fromDate, asOf, scope); err != nil {
 		return nil, err
 	}
-	rows, err := store.reader.QueryContext(ctx, `SELECT c.trade_date,c.tab_name,c.tab_name,
+	rows, err := store.readDB().QueryContext(ctx, `SELECT c.trade_date,c.tab_name,c.tab_name,
 p.stock_code,p.stock_name
 FROM ths_theme_tab_stock c
 JOIN ths_theme_tab_stock p
@@ -233,7 +233,7 @@ func (store *Store) ReadAccumulatedThemeProfiles(
 	}
 	coverage := limitup.ThemeCoverage{AsOf: asOf}
 	var firstDate any
-	if err := store.reader.QueryRowContext(ctx,
+	if err := store.readDB().QueryRowContext(ctx,
 		`SELECT MIN(trade_date),COUNT(DISTINCT stock_code) FROM ths_theme_tab_stock
 		 WHERE source=? AND scope=? AND usable=1 AND trade_date<=?`,
 		thsfocus.Source, scope, asOf).Scan(&firstDate, &coverage.StockCount); err != nil {
@@ -282,7 +282,7 @@ ORDER BY tab_name,trade_date,stock_code`
 	for _, theme := range unique {
 		args = append(args, theme)
 	}
-	rows, err := store.reader.QueryContext(ctx, query, args...)
+	rows, err := store.readDB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

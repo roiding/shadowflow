@@ -29,26 +29,19 @@ import {
   type ThsFocusTab,
   type ThsFocusTabHit,
 } from './api/thsfocus'
+import { formatNumber, formatShanghaiDateTime, signedClass } from './utils/format'
 import './ths-focus.css'
 
 function formatCount(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '--'
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 }).format(value)
+  return formatNumber(value, 0)
 }
 
 function formatDateTime(value: string | undefined): string {
-  if (!value) return '--'
-  const parsed = new Date(value)
-  if (Number.isNaN(parsed.getTime())) return value
-  return parsed.toLocaleString('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    hour12: false,
-  })
+  return formatShanghaiDateTime(value, { fallbackToRaw: true })
 }
 
 function changeClass(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value) || value === 0) return 'ths-focus-neutral'
-  return value > 0 ? 'positive' : 'negative'
+  return signedClass(value, 'ths-focus-neutral')
 }
 
 function statusView(input: {

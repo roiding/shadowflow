@@ -20,9 +20,8 @@ frontend/node_modules/.tmp/
 服务器私密记忆.md
 
 # Backfill command binaries
-backend/backfill_concept
 backend/backfill_minutes
-backend/backfill_stock
+backend/native-kline-seal
 
 # Python/runtime artifacts
 __pycache__/

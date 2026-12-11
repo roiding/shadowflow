@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -43,6 +44,8 @@ type Server struct {
 	pool                    *proxypool.Manager
 	limitUpArchiveScheduled bool
 	limitUpScope            string
+	todayHistoryMu          sync.Mutex
+	todayHistoryCache       []todayStaticHistoryEntry
 }
 
 type Options struct {
@@ -119,7 +122,8 @@ func New(store repository.Store, calendar *tradingcalendar.Calendar, logger *slo
 	export := newRateLimiter(exportLimit)
 	scan := newRateLimiter(scanLimit)
 	scanGate := scanConcurrencyGate()
-	limitUpGate := limitUpConcurrencyGate()
+	limitUpTodayGate := limitUpConcurrencyGate()
+	limitUpReadGate := limitUpConcurrencyGateWithCapacity(4)
 	var trustedProxy *net.IPNet
 	if len(options) > 0 && options[0].TrustedProxyCIDR != "" {
 		_, parsed, err := net.ParseCIDR(options[0].TrustedProxyCIDR)
@@ -135,13 +139,17 @@ func New(store repository.Store, calendar *tradingcalendar.Calendar, logger *slo
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/api/v1/research/") && strings.HasSuffix(r.URL.Path, "/export"):
 				limiter = export
-			case r.URL.Path == "/api/v1/focus/scan", r.URL.Path == "/api/v1/focus/three-day", strings.HasPrefix(r.URL.Path, "/api/v1/limit-up/"):
+			case r.URL.Path == "/api/v1/focus/scan",
+				r.URL.Path == "/api/v1/focus/three-day",
+				r.URL.Path == "/api/v1/limit-up/today-network",
+				r.URL.Path == "/api/v1/limit-up/overview",
+				strings.HasPrefix(r.URL.Path, "/api/v1/limit-up/stocks/") && !strings.HasSuffix(r.URL.Path, "/dark-money"):
 				// three-day runs the same multi-day scan pipeline as /scan and
 				// must share its stricter budget, not the normal read bucket.
 				limiter = scan
 			}
-			if !limiter.allow(limiterKey(r)) {
-				w.Header().Set("Retry-After", "1")
+			if allowed, retryAfter := limiter.allow(limiterKey(r)); !allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 				writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 				return
 			}
@@ -209,10 +217,10 @@ func New(store repository.Store, calendar *tradingcalendar.Calendar, logger *slo
 			r.Get("/collection-runs", server.collectionRuns)
 			r.With(scanGate).Get("/focus/three-day", server.threeDayFocus)
 			r.With(scanGate).Post("/focus/scan", server.focusScan)
-			r.With(limitUpGate).Get("/limit-up/overview", server.limitUpOverview)
-			r.With(limitUpGate).Get("/limit-up/stocks/{code}", server.limitUpStock)
-			r.With(limitUpGate).Get("/limit-up/stocks/{code}/dark-money", server.limitUpTodayDarkMoney)
-			r.With(limitUpGate).Get("/limit-up/today-network", server.limitUpTodayNetwork)
+			r.With(limitUpReadGate).Get("/limit-up/overview", server.limitUpOverview)
+			r.With(limitUpReadGate).Get("/limit-up/stocks/{code}", server.limitUpStock)
+			r.Get("/limit-up/stocks/{code}/dark-money", server.limitUpTodayDarkMoney)
+			r.With(limitUpTodayGate).Get("/limit-up/today-network", server.limitUpTodayNetwork)
 			r.Get("/limit-up/quality", server.limitUpQuality)
 			r.Get("/limit-up/focus", server.thsFocus)
 			r.Get("/system/status", server.status)
@@ -538,26 +546,6 @@ func (s *Server) boardQuotes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, envelope{Data: result, Meta: meta})
 }
 
-func (s *Server) relationChanges(w http.ResponseWriter, r *http.Request) {
-	tradeDate, ok := dateParam(w, r.URL.Query().Get("trade_date"))
-	if !ok {
-		return
-	}
-	var boardType graymarket.BoardType
-	if value := r.URL.Query().Get("type"); value != "" {
-		boardType, ok = relationBoardTypeParam(w, value)
-		if !ok {
-			return
-		}
-	}
-	changes, err := s.store.RelationChanges(r.Context(), tradeDate, boardType)
-	if err != nil {
-		s.internalError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, envelope{Data: changes, Meta: map[string]any{"trade_date": tradeDate, "board_type": boardType}})
-}
-
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	metrics, err := s.store.OperationalMetrics(r.Context())
 	if err != nil {
@@ -743,6 +731,10 @@ func (s *Server) intraday(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_board_code", "board code must use the BKxxxx form")
 		return
 	}
+	if interval := r.URL.Query().Get("interval"); interval != "" && interval != "5m" {
+		writeError(w, http.StatusBadRequest, "invalid_interval", "interval must be 5m")
+		return
+	}
 	tradeDate := r.URL.Query().Get("trade_date")
 	if tradeDate == "" {
 		tradeDate = time.Now().In(s.location).Format("2006-01-02")
@@ -784,6 +776,10 @@ func (s *Server) trend(w http.ResponseWriter, r *http.Request) {
 	}
 	if !boardCodeValid(chi.URLParam(r, "code")) {
 		writeError(w, http.StatusBadRequest, "invalid_board_code", "board code must use the BKxxxx form")
+		return
+	}
+	if interval := r.URL.Query().Get("interval"); interval != "" && interval != "5m" {
+		writeError(w, http.StatusBadRequest, "invalid_interval", "interval must be 5m")
 		return
 	}
 	from, to, ok := rangeParams(w, r, s.location)
@@ -1080,7 +1076,15 @@ func (s *Server) collectionRuns(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit := 100
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > 500 {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer between 1 and 500")
+			return
+		}
+		limit = parsed
+	}
 	runs, err := s.store.RecentRuns(r.Context(), tradeDate, limit)
 	if err != nil {
 		s.internalError(w, err)
@@ -1089,15 +1093,22 @@ func (s *Server) collectionRuns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, envelope{Data: runs, Meta: map[string]any{"count": len(runs), "trade_date": tradeDate}})
 }
 
-func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().In(s.location)
-	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{
+	data := map[string]any{
 		"server_time": now, "timezone": "Asia/Shanghai", "market_status": s.marketStatus(now),
 		"trading_day": s.calendar.IsTradingDay(now), "latest_trading_day": s.latestTradingDay(now),
 		"event_research_as_of": s.eventResearchAsOf(now),
 		"uptime_seconds":       int64(time.Since(s.started).Seconds()), "trading_calendar": s.calendar.Coverage(now),
 		"proxy_pool": s.proxyPoolStatus(),
-	}})
+	}
+	if s.store != nil {
+		today := now.Format("2006-01-02")
+		if dates, err := s.store.DailyCloseTradeDates(r.Context(), today, 1); err == nil && len(dates) > 0 {
+			data["daily_close_as_of"] = dates[len(dates)-1]
+		}
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: data})
 }
 
 func (s *Server) proxyPoolStatus() proxypool.Status {
@@ -1159,6 +1170,10 @@ func (s *Server) exportResearch(w http.ResponseWriter, r *http.Request) {
 	code := r.URL.Query().Get("code")
 	if !boardCodeValid(code) {
 		writeError(w, http.StatusBadRequest, "invalid_board_code", "code must use the BKxxxx form")
+		return
+	}
+	if format := r.URL.Query().Get("format"); format != "" && format != "csv" {
+		writeError(w, http.StatusBadRequest, "invalid_format", "format must be csv")
 		return
 	}
 	from, to, ok := rangeParams(w, r, s.location)
@@ -1396,5 +1411,3 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
-
-var _ = strings.Builder{}

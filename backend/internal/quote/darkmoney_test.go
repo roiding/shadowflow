@@ -30,7 +30,7 @@ func TestLimitUpLiveDarkMoneySourceDeduplicatesCandidates(t *testing.T) {
 	}}}
 	source := NewLimitUpLiveDarkMoneySource(upstream)
 	result, err := source.ReadLiveDarkMoney(
-		context.Background(), "2026-11-11", []string{"001389", "001389", "bad", "000001"}, at,
+		context.Background(), "2026-11-11", []string{"001389", "001389", "bad", "12345a", "ABCDEF", "000001"}, at,
 	)
 	if err != nil {
 		t.Fatal(err)

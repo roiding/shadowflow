@@ -275,7 +275,6 @@ type Store interface {
 	SaveStockKlines(context.Context, string, []graymarket.StockKlinePoint) error
 	MissingStockKlineCodes(context.Context, string) ([]string, error)
 	CompactResearch(context.Context, string) ([]QualitySummary, error)
-	CleanupIntraday(context.Context, string) error
 	CleanupArchivedIntraday(context.Context, string) error
 	LatestRank(context.Context, graymarket.RankType) ([]graymarket.RankRecord, error)
 	RankAt(context.Context, graymarket.RankType, string, time.Time) ([]graymarket.RankRecord, error)

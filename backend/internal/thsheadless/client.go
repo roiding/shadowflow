@@ -355,12 +355,16 @@ func serializeCookie(cookie *http.Cookie) string {
 	return cookie.Name + "=" + cookie.Value
 }
 
+var cdpHTTPClient = &http.Client{
+	Timeout: 5 * time.Second,
+}
+
 func waitForEndpoint(ctx context.Context, endpoint string) error {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/json/version", nil)
 		if err == nil {
-			response, requestErr := http.DefaultClient.Do(request)
+			response, requestErr := cdpHTTPClient.Do(request)
 			if requestErr == nil {
 				_ = response.Body.Close()
 				if response.StatusCode == http.StatusOK {
@@ -386,7 +390,7 @@ func createTab(ctx context.Context, endpoint, pageURL string) (tabInfo, error) {
 	if err != nil {
 		return tabInfo{}, fmt.Errorf("%w: invalid tab request", ErrUnavailable)
 	}
-	response, err := http.DefaultClient.Do(request)
+	response, err := cdpHTTPClient.Do(request)
 	if err != nil {
 		return tabInfo{}, fmt.Errorf("%w: create tab", ErrUnavailable)
 	}

@@ -1,6 +1,6 @@
 # ShadowFlow 暗流
 
-面向行业、概念和个股资金趋势研究的单机 Web 系统。Go 服务在交易日 `09:31-11:30`、`13:01-15:00` 每分钟采集完整板块榜，仅供盘中实时展示。每个交易日 `16:30` 从东方财富 `darktrade` 与 `darktradetick` 独立重新抓取行业、概念、个股完整日终榜及 48 个五分钟累计资金点；`16:45` 采集同花顺题材补充，`16:50` 起用登录态采集同花顺涨停受限数据，`17:00` 起抓取有成交个股的 48 根未复权五分钟 K。完整日归档直接按交易日长期累积，每日保存一份主数据，内容变化后追加不可变的封存摘要；日级特征使用交易所日历，`1/3/5/10/20` 日标签当前仅提供未复权价格变化诊断，尚不具备训练资格。盘中工作数据只在长期数据全部完整后由次日 `09:00` 任务清理。
+面向行业、概念和个股资金趋势研究的单机 Web 系统。Go 服务在交易日 `09:31-11:30`、`13:01-15:00` 每分钟采集完整板块榜，仅供盘中实时展示。每个交易日 `16:30` 从东方财富 `darktrade` 与 `darktradetick` 独立重新抓取行业、概念、个股完整日终榜及 48 个五分钟累计资金点，并在三类资金与日终榜齐全后独立完成当日封存；`16:45` 采集同花顺题材补充，`16:50` 起用登录态采集同花顺涨停受限数据；日常调度已停用逐日 `stock-kline`，改为每周最后一个交易日 `18:00` 执行 `weekly-kline`（`17:55` 代理预热），按周区间一次拉取有成交个股缺失的 48 根未复权五分钟 K 并对变更交易日重新封存修订版本。完整日归档直接按交易日长期累积，每日保存一份主数据，内容变化后追加不可变的封存摘要；日级特征使用交易所日历，`1/3/5/10/20` 日标签当前仅提供未复权价格变化诊断，尚不具备训练资格。各板块类型的盘中工作数据在该板块当日 48 点资金与日终截面完整后由次日 `09:00` 任务独立清理。
 
 东方财富数据源资料见 [项目记忆](项目记忆.md)。`push2/push2his` 的请求参数、Cookie 状态窗口、重试策略和故障判定统一以 [行情接口调用规范](docs/EASTMONEY_PUSH2_API.md) 为准。
 
@@ -82,9 +82,9 @@ python3 scripts/recover_intraday.py \
 
 离线验证可以使用 `--raw-directory /path/to/raw`，文件名为 `90.BK0448.json` 等；调用者需确认原始请求使用了未复权日 K。输出目录必须不存在。导出先用 SQLite online backup 固定数据库版本，需要容纳一份未压缩副本的额外磁盘空间；最终以目录重命名发布，失败不会留下半成品目标目录。脚本不接入生产 API/动态筛选，是否将救援数据用于筛选和分析需另行明确口径。
 
-- **整日资金重采**：`./collect -task end-of-day -date YYYY-MM-DD`（生产同路径，含限速/熔断/质量核算；上游仅保留约 5 个交易日）。成功后还需运行 `./collect -task stock-kline -date YYYY-MM-DD` 补齐行情并封存；资金任务成功不等于整个归档已完成。
+- **整日资金重采**：`./collect -task end-of-day -date YYYY-MM-DD`（生产同路径，含限速/熔断/质量核算；上游仅保留约 5 个交易日）。三类资金与日终榜齐全后会独立封存资金版本；若该日个股五分钟 K 线因重采失效或缺失，还需运行 `./collect -task stock-kline -date YYYY-MM-DD` 或区间补采 `./collect -task stock-kline-range -from YYYY-MM-DD -to YYYY-MM-DD` 补齐五分钟 K 并重新封存。
 - **个别盘中分钟缺失**：`backend/cmd/backfill_minutes`（`--trade-date`/`--clocks` 参数化；collect → insert → verify 三步，payload 有错误时 insert 会拒绝执行）。
-- 历史上的 `backfill_stock` / `backfill_concept` 已删除，资金修补统一走 `collect -task end-of-day`，个股行情及封存走 `collect -task stock-kline`。
+- 历史上的 `backfill_stock` / `backfill_concept` 已删除，资金修补统一走 `collect -task end-of-day`，个股五分钟 K 补采及重封存统一走 `collect -task stock-kline-range`（或单日 `collect -task stock-kline`）。
 
 分批资金采集先写隔离暂存表，只有候选代码全集均具备 48 点时，才在单个事务内替换对应主归档并更新质量清单。中途失败或发布事务失败不会覆盖旧归档；完成/失败运行的暂存数据会清理，过期运行由维护任务回收。成功替换个股资金后，旧 K 线会失效并等待上述行情任务补齐。
 
@@ -107,7 +107,7 @@ curl 'http://localhost:8080/api/v1/relations/changes?trade_date=2026-08-13'
 
 - “暗盘排名”是上游暗盘榜原始排名；“控盘度排名”按控盘度降序计算。
 - 估算成交额 = `abs(dark_money) / dark_activity`；活跃度使用接口原始小数。
-- 控盘度 = `main_money_inflow / 估算成交额 × 100`，保留两位小数，不带 `%`。主力净流入已经含暗盘，不再叠加一次暗盘资金。
+- 今日监控板块控盘度 = `main_money_inflow / 估算成交额 × 100`（要求 `money_available`、`dark_money != 0` 且 `dark_activity > 0`），保留两位小数，不带 `%`。主力净流入已经含暗盘，不再叠加一次暗盘资金。
 - 今日最新完整截面与前一个交易日的完整收盘截面，分别按控盘度降序排名。行业、概念分开计算，两日均采用上述估算口径；动态筛选和收盘个股使用归档的日终成交额。
 - 排名变化 = `昨日控盘排名 - 今日控盘排名`。上升小标显示红色 `↑3`，下降显示绿色 `↓2`，持平显示 `—`；缺少昨日数据时小标显示 `--`，当前名次仍然保留。仅当昨日全榜可用且没有此代码时，显示“新入榜”。悬停可查看比较日期及两日名次。
 - 排名使用未四舍五入的控盘度；完全相同值并列（如 `1、1、3`）。搜索、分页及其他列的排序不改变控盘排名，表头按当前控盘度名次排序。
@@ -116,7 +116,7 @@ curl 'http://localhost:8080/api/v1/relations/changes?trade_date=2026-08-13'
 
 最新榜单元数据提供前一交易日，排名计算在前端完成。旧后端未返回比较日期时，当前排名仍可展示，变化小标为 `--`。
 
-今日监控榜单和收盘个股榜的字段按钮支持勾选显示列，默认全部展示，至少保留一列，可恢复默认。两个表格分别保存到浏览器 `localStorage` 的 `shadowflow.monitor.columns.v1` 和 `shadowflow.stocks.columns.v1`，移动端也遵循勾选结果。收盘个股的“控盘度”使用 `main_money_inflow / turnover × 100`，保留两位小数、不带 `%`；资金或成交额不可用时显示 `--`。
+今日监控榜单和收盘个股榜的字段按钮支持勾选显示列，默认全部展示，至少保留一列，可恢复默认。两个表格分别保存到浏览器 `localStorage` 的 `shadowflow.monitor.columns.v1` 和 `shadowflow.stocks.columns.v1`，移动端也遵循勾选结果。收盘个股的“控盘度”使用 `main_money_inflow / turnover × 100`，要求 `money_available` 且 `turnover > 0`，保留两位小数、不带 `%`；资金不可用或 `turnover <= 0` 时显示 `--`。
 
 今日监控的级联成分股表同时展示近 365 个自然日的收盘涨停、触板、炸板、封板率和跌停天数，默认按收盘涨停次数降序排列。统计读取本地涨停、炸板、跌停三池归档，并按板块截面日截止；未采集日不补零。接口返回实际归档首末日期和完整样本日数，归档不可用时股性列显示 `--`，不会把缺失误写成 0 次。封板率 = 收盘涨停天数 / 触板天数，跌停独立统计，不进入上涨侧分母。
 
@@ -124,7 +124,7 @@ curl 'http://localhost:8080/api/v1/relations/changes?trade_date=2026-08-13'
 
 “股票联动”页面以同花顺涨停聚焦的完整涨停池、炸板池、跌停池为独立事件数据源，不依赖日 K、五分钟行情或成份归档。直接查看股票支持代码、中文名称、拼音首字母/全拼；按 30/90/180/365 自然日回看，先按同花顺涨停简图（`tab_list/all_tab_data`）的历史累计分类标签做股票多标签聚类，再保留全市场同日涨停/触板/跌停共振口径；展示同题材联动、条件共现率、Jaccard、提升倍数与共同日期，以及封板/炸板/回封、开板次数、首次触板时段、跌停频率和触涨停后跌停记录。未分类/其他/原因不明的分类不参与聚类，东财行业/概念不作为题材主线来源。缺失日期不补零、未知开板次数不当成零，小样本明确提示。
 
-日常事件采集由独立 `end-of-day-events` 盘后子任务执行，在交易日 `16:30`、`16:35`、`16:40` 发出邀请；单次预算 10 分钟，最多 3 次尝试。同花顺题材补充由独立的 `ths-focus` 子任务在 `16:45` 触发，受限的同花顺账号数据由独立 `ths-account-data` 子任务在 `16:50`、`17:10`、`17:50` 采集；后两者都在个股五分钟 K 的 `17:00` 归档之前，账号数据还要求先有当日涨停事件归档。服务启动时在非盘中窗口恢复最近交易日，交易日 `09:30–16:00` 不恢复。开关 `SHADOWFLOW_LIMIT_UP_ARCHIVE_ENABLED` 在Compose中默认 `true`，直接运行Go程序时默认 `false`，既有实时、盘后行情及成份开关保持原状。
+日常事件采集由独立 `end-of-day-events` 盘后子任务执行，在交易日 `16:30`、`16:35`、`16:40` 发出邀请；单次预算 10 分钟，最多 3 次尝试。同花顺题材补充由独立的 `ths-focus` 子任务在 `16:45` 触发，受限的同花顺账号数据由独立 `ths-account-data` 子任务在 `16:50`、`17:10`、`17:50` 采集（要求先有当日涨停事件归档）；每周最后一个交易日 `18:00` 的 `weekly-kline` 排在上述同花顺任务之后运行。服务启动时在非盘中窗口恢复最近交易日，交易日 `09:30–16:00` 不恢复。开关 `SHADOWFLOW_LIMIT_UP_ARCHIVE_ENABLED` 在 `compose.yaml` 中默认 `true`，直接运行 Go 程序时默认 `false`，既有实时、盘后行情及成份开关保持原状。
 
 今日监控的板块成分股、动态筛选的个股结果和收盘个股均提供“联动/股性”快查。快查默认回看 365 自然日、最少共同 1 次，并可调整回看周期、市场范围、共现事件、最少共同次数和 Top 5/Top 10；联动结果按共同次数降序展示，便于识别与当前股票最常同步异动的对象。快查与完整页显示实际事件样本截止日；完整页 URL 保存研究上下文和返回来源（`monitor`、`focus` 或 `stocks`），支持候选股票搜索和六位代码手输。事件明细与共同日期可查看；点击事件日期跳回收盘个股尚未实现。
 
@@ -144,7 +144,7 @@ curl 'http://localhost:8080/api/v1/relations/changes?trade_date=2026-08-13'
 
 ## 动态连续筛选
 
-前端“动态筛选”页允许分别为概念和个股添加或删除任意条件，选择“全部满足”或“任一满足”，并配置连续交易日数、是否仅主板、是否排除 ST、个股是否必须属于命中概念。内置初始模板就是原始策略：连续 3 日，概念成交额大于 500 亿元、个股成交额大于 2 亿元，换手率大于 3%，涨幅 1%–6%，控盘度 1.5–6。控盘度按 `(主力明盘 + 主力暗盘) / 成交额 × 100` 即时计算，前端统一显示为两位小数、不带 `%`；API 字段继续使用 `control_coefficient`。
+前端“动态筛选”页允许分别为概念和个股添加或删除任意条件，选择“全部满足”或“任一满足”，并配置连续交易日数、是否仅主板、是否排除 ST、个股是否必须属于命中概念。内置初始模板就是原始策略：连续 3 日，概念成交额大于 500 亿元、个股成交额大于 2 亿元，换手率大于 3%，涨幅 1%–6%，控盘度 1.5–6。动态筛选控盘度按 `(regular_money + dark_money) / turnover × 100` 即时计算（必须满足 `money_available` 且 `turnover > 0`，`turnover <= 0` 时标记该指标不可用；API 字段名沿用 `control_coefficient`，区别于研究特征表 `daily_feature.control_coefficient = signed_dark_activity / turnover_rate` 的换手率口径），前端统一显示为两位小数、不带 `%`。
 
 筛选读取本系统已经原子归档的完整 `daily_close`，不请求东方财富概念历史 K 线。只有累积日期达到所选连续日数才会计算结果；不足时接口明确返回 `ready=false`，不会补值或推测。停牌个股不会使整日失效，但它本身因缺少可用行情而不会入选。
 
@@ -188,9 +188,9 @@ docker compose -f /mnt/data/docker-compose.yml up -d --no-deps --pull never shad
 
 仓库地址为 `github.com/roiding/shadowflow`。GHCR 私有包需要具有读取权限的 Personal Access Token；公开包可以省略登录。`compose.yaml` 使用发布镜像，没有 `build` 配置；日常部署应使用 Actions 产出的固定镜像标签或摘要。
 
-GitHub Actions 位于 `.github/workflows/arm64-image.yaml`。它先运行 Go race 测试/`go vet`、脚本回归和 React lint/test/build，再构建 `linux/arm64` 镜像。Docker 构建阶段也运行后端测试/vet、前端 lint/test/build；只有 npm 漏洞检查及 `govulncheck` 对实际目标架构的 `shadowflow`、`collect` 两个二进制扫描都成功，才可生成最终镜像。发布前另以 Trivy 检查最终镜像的操作系统和库，HIGH/CRITICAL 告警（包括尚无补丁的告警）会阻止发布；再经 QEMU 验证就绪、鉴权、静态页面和 Alpine 备份/日历脚本。所有门槛通过后，`main` 分支推送、`v*` 标签或手工触发才发布 GHCR，Pull Request 不发布。
+GitHub Actions 位于 `.github/workflows/arm64-image.yaml`。它先在 `verify` 任务中运行 Go race 测试/`go vet`、脚本回归和 React lint/test/build，再传入 `SKIP_BUILD_TESTS=true` 构建 `linux/arm64` 镜像（独立执行 `docker build` 时 `ARG SKIP_BUILD_TESTS=false` 默认仍会在镜像构建阶段运行后端测试/vet 与前端 lint/test/build）；只有 npm 漏洞检查及 `govulncheck` 对实际目标架构的 `shadowflow`、`collect` 两个二进制扫描都成功，才可生成最终镜像。发布前另以 Trivy 检查最终镜像的操作系统和库，HIGH/CRITICAL 告警（包括尚无补丁的告警）会阻止发布；再经 QEMU 只读挂载 `scripts/tests/alpine-smoke.sh` 验证就绪、鉴权、静态页面和 Alpine 备份/日历脚本。所有门槛通过后，`main` 分支推送、`v*` 标签或手工触发才发布 GHCR，Pull Request 不发布。
 
-容器基线固定为 `golang:1.26.10-alpine3.24`、`node:22.23.2-alpine3.24` 和 `alpine:3.24.1`；`golang.org/x/text` 使用 v0.43.0。Go 构建设置 `GOTOOLCHAIN=local`，避免自动改用未核验版本；`go.mod` 的 1.26.0 仅是语言最低要求，不是生产安全补丁要求。本机 Go/Node 无需为部署改装。运行时不包含 Go/Node 工具链，包含服务、采集器、静态前端、SQLite 和用于同花顺登录握手的 Chromium；Compose 内存限制为 1536 MiB。前端仅为 TypeScript ESLint 的间接依赖固定 `minimatch` 11.0.1，修复 GHSA-g3hv-75wg-m249；不豁免 npm 漏洞门槛。
+容器基线固定为 `golang:1.26.11-alpine3.24`、`node:22.23.2-alpine3.24` 和 `alpine:3.24.1`；`golang.org/x/text` 使用 v0.43.0。Go 构建设置 `GOTOOLCHAIN=local`，避免自动改用未核验版本；`go.mod` 的 1.26.0 仅是语言最低要求，不是生产安全补丁要求。本机 Go/Node 无需为部署改装。运行时不包含 Go/Node 工具链，包含服务、采集器、静态前端、SQLite 和用于同花顺登录握手的 Chromium（基础 APK 层缓存于 `VULN_DB_REFRESH` 增量 `apk upgrade` 之前）；Compose 内存限制为 1536 MiB。前端仅为 TypeScript ESLint 的间接依赖固定 `minimatch` 11.0.1，修复 GHSA-g3hv-75wg-m249；不豁免 npm 漏洞门槛。
 
 CI 每轮设置不同的 `VULN_DB_REFRESH`，重新更新运行时 Alpine 包并执行漏洞扫描，不复用旧安全结果。手动源码构建也应刷新该参数：
 
@@ -213,7 +213,8 @@ docker buildx build --platform linux/arm64 --load \
 | `SHADOWFLOW_CALENDAR_REFRESH_LEAD_DAYS` | `45` | 距离显式日历到期多少天时开始刷新 |
 | `SHADOWFLOW_STATIC_DIR` | `/app/web` | React 构建产物 |
 | `SHADOWFLOW_PAGE_SIZE` | `100` | 上游分页大小 |
-| `SHADOWFLOW_REQUEST_TIMEOUT_SECONDS` | `5` | 单次上游请求超时 |
+| `SHADOWFLOW_REQUEST_TIMEOUT_SECONDS` | `12` | 单次上游请求超时秒数（Go 二进制与 `compose.yaml` 默认均为 `12`，范围 `1..300`） |
+| `SHADOWFLOW_SQLITE_READ_CONNS` | `4` | SQLite 并发只读连接池上限（范围 `1..32`） |
 | `SHADOWFLOW_QUOTE_BASE_URLS` | `https://push2.eastmoney.com,https://push2delay.eastmoney.com` | 行情接口候选域名；主域空响应、网络错误或临时服务错误时切换 delay 域 |
 | `SHADOWFLOW_MARKET_PROVIDER_COOLDOWN_SECONDS` | `300` | 行情供应商失败后的冷却秒数（10..3600）；冷却期内后续请求直接使用同花顺备源，不重复撞故障源 |
 | `SHADOWFLOW_PROXY_POOL_URL` | 空 | 新版代理池服务根地址或 `/api/v1`；为空时上游直连，配置后严格走代理 |
@@ -229,9 +230,9 @@ docker buildx build --platform linux/arm64 --load \
 | `SHADOWFLOW_PROXY_POOL_PROTOCOLS` | `http,socks5` | 允许使用的代理协议 |
 | `SHADOWFLOW_PROXY_POOL_DIRECT_FALLBACK` | `false` | 新版接入必须保持 false，不允许绕过预热或代理供应不足 |
 | `SHADOWFLOW_SCHEDULER_ENABLED` | `true` | 是否运行盘中和盘后采集调度；健康检查或只读 API 模式可设为 `false` |
-| `SHADOWFLOW_LIMIT_UP_ARCHIVE_ENABLED` | `true` | 是否启用独立 `end-of-day-events` 涨跌停事件、`ths-focus` 题材补充与同花顺账号数据盘后归档；不改变行情与成份任务开关 |
+| `SHADOWFLOW_LIMIT_UP_ARCHIVE_ENABLED` | Go `false` / Compose `true` | 是否启用独立 `end-of-day-events` 涨跌停事件、`ths-focus` 题材补充与同花顺账号数据盘后归档；直接运行 Go 程序默认 `false`，`compose.yaml` 默认 `true` |
 | `SHADOWFLOW_LIMIT_UP_SCOPE` | `HS,GEM2STAR` | 事件归档范围，可选 `HS,GEM2STAR` 或 `HS,GEM2STAR,ST,NEW` |
-| `SHADOWFLOW_THS_AUTO_LOGIN` | `true` | 同花顺账号自动登录；要求 `SHADOWFLOW_THS_USERNAME/THS_PASSWORD`（或 `SHADOWFLOW_THS_CREDENTIALS_FILE`）与 `SHADOWFLOW_THS_HEADLESS_BROWSER` |
+| `SHADOWFLOW_THS_AUTO_LOGIN` | Go `false` / Compose `true` | 同花顺账号自动登录；直接运行 Go 程序默认 `false`，`compose.yaml` 默认 `true`，要求凭据与 `SHADOWFLOW_THS_HEADLESS_BROWSER` |
 | `SHADOWFLOW_THS_USERNAME` / `SHADOWFLOW_THS_PASSWORD` | 空 | 同花顺账号凭据（compose 环境变量，`docker inspect` 可见）；与凭据文件二选一 |
 | `SHADOWFLOW_THS_HEADLESS_BROWSER` | `/usr/bin/chromium-browser` | 无头浏览器路径，登录态写入数据库 `ths_session` 表 |
 | `SHADOWFLOW_THS_CHROME_ARGS` | 容器内 `--no-sandbox --disable-dev-shm-usage` | 无头浏览器附加启动参数（空白分隔） |
@@ -244,7 +245,7 @@ docker buildx build --platform linux/arm64 --load \
 
 代理池接口格式和运行策略见 [docs/PROXY_POOL_API.md](docs/PROXY_POOL_API.md)。代理池只作用于东方财富上游请求，代理控制 API 和交易日历请求保持独立。服务启动不访问代理池，启用调度后在采集前发起异步预热并等待真实完成；供应不足不阻止只读 Web 服务启动。
 
-成分同步每天 `07:00` 启动一个持续任务，`06:55` 提前预热；失败后间隔30分钟，在当天盘前、午休及收盘后的窗口继续，非交易日全天视为休盘。盘后归档 `16:25` 预热，五分钟 K `16:55/17:25/19:55` 预热。提前预热不是预约存活代理，业务启动时过旧的完成结果会重新检查/预热，领取时仍由代理池验证当前资格。所有 Go 上游采集共用最多四个代理 worker，健康会话续租、失败反馈并释放后换代理，五分钟正式主路径直接请求 `klt=5,fqt=0`，不再合成一分钟数据。Compose 为代理业务请求采用 12 秒超时，可通过环境变量调整。
+成分同步每天 `07:00` 启动一个持续任务，`06:55` 提前预热；失败后间隔30分钟，在当天盘前、午休及收盘后的窗口继续，非交易日全天视为休盘。盘后资金归档在交易日 `16:25` 预热，周度五分钟 K（`weekly-kline`）在每周最后一个交易日 `17:55` 预热。提前预热不是预约存活代理，业务启动时过旧的完成结果会重新检查/预热，领取时仍由代理池验证当前资格。所有 Go 上游采集共用最多四个代理 worker，健康会话续租、失败反馈并释放后换代理，五分钟正式主路径直接请求 `klt=5,fqt=0`，不再合成一分钟数据。Go 二进制与 Compose 对上游业务请求默认均采用 12 秒超时，可通过环境变量调整。
 
 `backend/config/trading_calendar.json` 已内置 2026 年 A 股休市日期、`covered_years` 和 `valid_through`。服务每天检查覆盖期，距离到期不足阈值时读取交易所年度休市安排；只有年度标题、日期范围和最少假日数全部校验通过才原子替换，失败时保留旧文件。刷新保留已有年度，缺失的中间年份不按工作日推断；当前年度缺失时优先补该年度。覆盖状态同时出现在 `/api/v1/system/status` 和 Prometheus 指标中。
 
@@ -304,6 +305,7 @@ docker compose start shadowflow
 cd backend
 go run ./cmd/collect -task boards -date 2026-08-13 -at 14:30
 go run ./cmd/collect -task end-of-day -date 2026-08-13
+go run ./cmd/collect -task stock-kline-range -from 2026-08-10 -to 2026-08-14
 go run ./cmd/collect -task stock-kline -date 2026-08-13
 go run ./cmd/collect -task cleanup -date 2026-08-14
 go run ./cmd/collect -task maintenance -date 2026-08-14
@@ -317,7 +319,7 @@ go run ./cmd/collect -task relations -date "$(TZ=Asia/Shanghai date +%F)"
 docker compose run --rm --entrypoint /app/collect shadowflow -task relations -date "$(TZ=Asia/Shanghai date +%F)"
 ```
 
-`end-of-day` 在 `16:30` 执行，失败时于 `16:35`、`16:40` 补试，原子写入行业、概念、个股各自的完整日终榜和 48 个盘后修订资金点。`ths-focus` 在 `16:45`、`ths-account-data` 在 `16:50/17:10/17:50` 执行，都在个股五分钟 K 之前。`stock-kline` 在 `17:00` 执行，并于 `17:30`、`20:00` 补试，保存有成交个股的 48 根未复权五分钟 K。主源为东财直接五分钟，失败后切换到同花顺 `single_kline` 的 `adjust_type=actual`（不复权，来源记为 `ths_kline_5m_actual`）。不再把 241 根一分钟 `trends2` 报价聚合为五分钟 K：该路径在零成交竞价分钟会产生端点漂移；一分钟数据只在原生五分钟第一根开盘价与日 K 不一致时用于修正那根。各路径都要求当日完整 48 桶，并按日 K 的 OHLC 交叉校验；分钟量额保留原值，不与可能包含 `15:00-15:30` 盘后交易的日终截面强制一致。历史归档里已有的 `stock_trends_1m_241` 来源仅作识别，不再新增。K 线任务以当日已归档日终个股截面为候选源，每只股票只有完整 48 根才会在事务中落库；整批允许部分成功，后续运行只补当日缺失股票。历史日没有当日主归档时不依赖事后猜测，系统以每日实际采集为准。`cleanup` 每天 `09:00` 检查上一交易日：两类板块资金与日终、个股资金、五分钟 K、完整日终榜和日 K 任一不完整，都不会删除盘中工作数据。
+`end-of-day` 在 `16:30` 执行，失败时于 `16:35`、`16:40` 补试，原子写入行业、概念、个股各自的完整日终榜和 48 个盘后修订资金点，并在三类资金与日终榜均完整时立即独立封存当日资金归档（`SealEndOfDayFunding`）。`ths-focus` 在 `16:45`、`ths-account-data` 在 `16:50/17:10/17:50` 执行。日常调度不再运行逐日 `stock-kline`，改为在每周最后一个交易日 `18:00` 运行 `weekly-kline`（`17:55` 预热），对本周已归档日终个股截面中缺失五分钟 K 的股票每只发起一次区间请求（等同 CLI `-task stock-kline-range`），校验每日完整 48 桶后落库，并对写入更新的交易日重新封存修订版本与重算特征。单日手工修复仍可使用 `-task stock-kline -date YYYY-MM-DD`，主源为东财直接五分钟，失败后切换到同花顺 `single_kline` 的 `adjust_type=actual`（不复权，来源记为 `ths_kline_5m_actual`）；不再把 241 根一分钟 `trends2` 报价聚合为五分钟 K（一分钟数据仅在单日路径首根开盘价与日 K 不一致时用于修正首根），历史归档里已有的 `stock_trends_1m_241` 来源仅作识别，不再新增。K 线任务均以对应日已归档日终个股截面为候选源，每只股票某日只有完整 48 根才落库。`cleanup` 每天 `09:00` 按板块类型独立检查：某板块类型当日 48 点资金与日终截面完整即可清理该类型的盘中分钟工作数据，不再被个股五分钟 K 周度延迟或另一板块类型阻塞；`20:30` 的 `storage-archive` 负责将超过热保留窗口的盘中分钟归档至冷库。
 
 调度实例持久化在 SQLite `scheduled_job` 表中，使用原子 claim 和 lease 防止进程重启后重复执行；失败任务按类型保留重试预算，过期 lease 会自动回到队列。启动时会回补当日已错过且可安全重放的非分钟级任务。盘中采集、关系同步和盘后归档使用独立调度通道，关系扫描变慢不会阻塞分钟采集。每天 `09:05` 维护任务会按保留策略清理运行日志、调度任务、回收旧的临时原始响应、执行被动 WAL checkpoint，并按约 30 天周期运行 `PRAGMA optimize`。`/api/v1/research/quality` 的 `meta.archive_manifest` 提供统一的每日归档清单、代码集合摘要、来源契约和校验错误。
 
@@ -358,7 +360,7 @@ python3 scripts/export_research.py \
   --format both
 ```
 
-导出目录包含日期范围内的归档摘要、`daily_close`、`daily_features`、通过资格过滤的 `future_labels`、板块资金曲线和个股五分钟联合数据；数据库有分钟质检证据时一并导出 `stock_kline_quality`。导出先通过 SQLite online backup 固定一份磁盘快照，之后关闭源库连接，CSV、Parquet 和 `manifest.json` 均从同一快照生成；系统临时目录需额外容纳一份未压缩数据库，不会为整个导出过程持续持有源库读事务。
+导出目录包含日期范围内的归档摘要、`daily_close`、`daily_features`、通过资格过滤的 `future_labels`、板块资金曲线和个股五分钟联合数据；数据库有分钟质检证据时一并导出 `stock_kline_quality`。导出直接以只读连接（`?mode=ro`）开启可重复读快照事务（`BEGIN`），在内存 `TEMP` 表固定经校验的导出版本集合后开启 `PRAGMA query_only = ON`，无需向 `/tmp` 复制整份多 GiB 数据库，CSV、Parquet 和 `manifest.json` 均从同一一致性读快照生成且不会改动源库。
 
 仅导出完整清单与封存版本匹配、滚动特征来源仍有效的当前归档日。未封存、重采中、清单已变化但尚未重新封存、依赖窗口过期的日期不会混入，清单的 `excluded_dates` 列出范围内已存在但被排除的日期；范围内没有可导出的日期时直接失败。无内容变化的重复封存也会同步清单元数据。旧库被排除的日期需先完成采集/封存或修复分析，再重新导出。
 

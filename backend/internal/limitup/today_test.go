@@ -548,29 +548,38 @@ func TestScoreTodayCandidatesV2DropsCandidatesWithoutDirectionMembership(t *test
 
 func TestLiveCandidateUsesBoardSpecificLimitRatio(t *testing.T) {
 	now := time.Date(2026, 11, 11, 14, 30, 0, 0, Shanghai())
-	if limitUpRatio("600002") != 0.10 {
-		t.Fatalf("main-board ST must use the current 10%% limit, got %v", limitUpRatio("600002"))
+	if limitUpRatio("600002", "*ST样本") != 0.05 {
+		t.Fatalf("main-board ST must use the 5%% limit, got %v", limitUpRatio("600002", "*ST样本"))
+	}
+	if limitUpRatio("300002", "*ST创业") != 0.20 || limitUpRatio("920001", "北交样本") != 0.30 {
+		t.Fatalf("gem ST or 92xxxx BSE limit ratio mismatch")
 	}
 	main := TodayCandidate{Code: "600001", Name: "主板股"}
+	stMain := TodayCandidate{Code: "600002", Name: "ST主板"}
 	gem := TodayCandidate{Code: "300001", Name: "创业板股"}
 	quotes := map[string]LiveQuote{
 		"600001": {
 			Code: "600001", Available: true, PreviousClose: 10, HighPrice: 11,
 			ChangePct: 0.099, TurnoverRate: 0.05, ListingDate: "20200101", FetchedAt: now,
 		},
+		"600002": {
+			Code: "600002", Available: true, PreviousClose: 10, HighPrice: 10.5,
+			ChangePct: 0.04, TurnoverRate: 0.05, ListingDate: "20200101", FetchedAt: now,
+		},
 		"300001": {
 			Code: "300001", Available: true, PreviousClose: 10, HighPrice: 11.9,
 			ChangePct: 0.15, TurnoverRate: 0.05, ListingDate: "20200101", FetchedAt: now,
 		},
 	}
-	if !populateLiveCandidate(&main, quotes) || !populateLiveCandidate(&gem, quotes) {
+	if !populateLiveCandidate(&main, quotes) || !populateLiveCandidate(&stMain, quotes) || !populateLiveCandidate(&gem, quotes) {
 		t.Fatal("display quotes must attach")
 	}
-	if limitUpRatio("600001")*100 != 10 || limitUpRatio("300001")*100 != 20 ||
+	if limitUpRatio("600001", main.Name)*100 != 10 || stMain.LimitRatio != 5 || !stMain.TouchedLimit ||
+		limitUpRatio("300001", gem.Name)*100 != 20 ||
 		!main.TouchedLimit || gem.TouchedLimit ||
 		main.DistanceToLimit == nil || *main.DistanceToLimit <= 0 ||
 		gem.DistanceToLimit == nil || math.Abs(*gem.DistanceToLimit-5) > 1e-9 {
-		t.Fatalf("board-specific limit distance or touch flag is wrong: %+v %+v", main, gem)
+		t.Fatalf("board-specific limit distance or touch flag is wrong: %+v %+v %+v", main, stMain, gem)
 	}
 }
 

@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/roiding/shadowflow/internal/collector"
 	"github.com/roiding/shadowflow/internal/config"
@@ -31,7 +36,7 @@ func main() {
 
 func run() error {
 	var task, date, at, scope, codes, from, to string
-	flag.StringVar(&task, "task", "", "task: boards, end-of-day, stock-kline, stock-kline-range, board-daily-close-backfill, daily-close, relations, limit-up, ths-focus, ths-focus-range, ths-login, ths-auth-status, ths-account-data, cleanup, maintenance, analytics, or is-trading-day")
+	flag.StringVar(&task, "task", "", "task: boards, end-of-day, stock-kline, stock-kline-range, board-daily-close-backfill, daily-close, relations, limit-up, ths-focus, ths-focus-range, ths-login, ths-auth-status, ths-account-data, cleanup, maintenance, analytics, analytics-all, or is-trading-day")
 	flag.StringVar(&from, "from", "", "range start date YYYY-MM-DD for stock-kline-range or ths-focus-range")
 	flag.StringVar(&to, "to", "", "range end date YYYY-MM-DD for stock-kline-range or ths-focus-range")
 	flag.StringVar(&date, "date", "", "trade date in YYYY-MM-DD")
@@ -46,13 +51,20 @@ func run() error {
 		}
 		var store *sqlite.Store
 		if cfg.THSSessionFile == "" || task == "ths-account-data" {
-			store, err = sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+			store, err = sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 			if err != nil {
 				return err
 			}
 			defer store.Close()
 		}
 		return collectTHSAccount(cfg, store, task, date, codes)
+	}
+	if task == "analytics-all" {
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		return collectAnalyticsAll(cfg)
 	}
 	if task == "board-daily-close-backfill" {
 		if from == "" || to == "" {
@@ -100,7 +112,7 @@ func run() error {
 		return fmt.Errorf("date must use YYYY-MM-DD")
 	}
 	if task == "is-trading-day" {
-		path := os.Getenv("SHADOWFLOW_CALENDAR_PATH")
+		path := strings.TrimSpace(os.Getenv("SHADOWFLOW_CALENDAR_PATH"))
 		if path == "" {
 			path = "./config/trading_calendar.json"
 		}
@@ -126,7 +138,7 @@ func run() error {
 	if task == "ths-focus" {
 		return collectThsFocus(cfg, date, scope)
 	}
-	store, err := sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 	if err != nil {
 		return err
 	}
@@ -150,12 +162,19 @@ func run() error {
 	client := eastmoney.NewClient(cfg.UpstreamBaseURL, upstreamClient, cfg.PageSize).
 		WithQuoteBaseURLs(cfg.QuoteBaseURLs).
 		WithUpstreamGuard(upstreamResult.Guard)
-	marketProviders, err := marketdata.NewProviderSet(client, thsquote.NewClient("", &http.Client{Timeout: 20 * time.Second}),
+	thsQuoteClient := &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	marketProviders, err := marketdata.NewProviderSet(client, thsquote.NewClient("", thsQuoteClient),
 		marketdata.Options{Cooldown: cfg.MarketProviderCooldown, Logger: logger})
 	if err != nil {
 		return err
 	}
 	service := collector.New(client, store, logger).
+		WithAllowMissingQuotes(cfg.AllowMissingQuotes).
 		WithStockQuoteSource(marketProviders.DailyCloseQuotes).
 		WithBoardQuoteSource(marketProviders.BoardQuotes).
 		WithStockKlineSource(marketProviders.Klines).
@@ -170,7 +189,7 @@ func run() error {
 		// The full archive is intentionally sequential to avoid saturating the
 		// upstream guard and SQLite writer.
 		timeout = 90 * time.Minute
-	} else if task == "stock-kline" || task == "analytics" || task == "stock-kline-range" {
+	} else if task == "stock-kline" || task == "analytics" {
 		// Historical analysis repairs may rebuild up to sixty daily windows.
 		timeout = 90 * time.Minute
 	}
@@ -208,4 +227,26 @@ func run() error {
 	default:
 		return fmt.Errorf("unknown task %q", task)
 	}
+}
+
+func collectAnalyticsAll(cfg config.Config) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Hour)
+	defer cancel()
+	calendar, err := tradingcalendar.LoadRequired(cfg.CalendarPath)
+	if err != nil {
+		return fmt.Errorf("load analytics calendar: %w", err)
+	}
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	store.WithAnalyticsCalendar(calendar)
+	rebuilt, err := store.RebuildCalendarDerivedAnalytics(ctx)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"rebuilt_revisions": rebuilt})
 }

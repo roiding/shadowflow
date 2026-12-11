@@ -135,11 +135,6 @@ return_rate,relative_industry_return,max_favorable_return,max_adverse_return,lab
 FROM future_return_label WHERE label_version<>?`, futureLabelVersion); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE future_return_label
-SET label_status='legacy_unqualified'
-WHERE label_version<>?`, futureLabelVersion); err != nil {
-			return err
-		}
 		if _, err := tx.Exec(`DELETE FROM future_return_label
 WHERE label_version<>?`, futureLabelVersion); err != nil {
 			return err

@@ -29,4 +29,8 @@ test('generated API schema tracks the OpenAPI contract', () => {
   assert.match(schema, /mainline_candidates:/)
   assert.match(schema, /mainline_intersections:/)
   assert.match(schema, /history_excludes_today: true/)
+  assert.match(schema, /daily_close_as_of\?: string/)
+  assert.match(schema, /validation_status:.*"daily_ohlc_mismatch"/)
+  assert.match(schema, /LimitUpCountCorrection:/)
+  assert.match(schema, /ThsFocusArchive:/)
 })

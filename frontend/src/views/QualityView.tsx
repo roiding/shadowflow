@@ -1,8 +1,11 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { AlertTriangle, CalendarDays, Check, ChevronLeft, ChevronRight, Info, Server } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { AlertTriangle, CalendarDays, Check, Info, Server } from 'lucide-react'
 
 import type { CollectionRun, DailyArchiveManifest, QualitySummary, StockArchiveQuality } from '../api/types'
+import { EmptyState, InlineNotice } from '../components/Notice'
+import { Pagination } from '../components/Pagination'
 import { collectionRunLabel } from '../qualityStatus'
+import { formatNumber, formatShanghaiTime } from '../utils/format'
 import { LimitUpArchivePanel } from './LimitUpArchivePanel'
 import { RelationQualityPanel } from './RelationQualityPanel'
 
@@ -10,17 +13,6 @@ type BoardType = 'industry' | 'concept'
 
 const BOARD_LABELS: Record<BoardType, string> = { industry: '行业', concept: '概念' }
 const RUN_PAGE_SIZE = 20
-
-function formatTime(value?: string) {
-  if (!value) return '--'
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value.slice(11, 16) : date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' })
-}
-
-function formatNumber(value: number, digits = 0) {
-  if (!Number.isFinite(value)) return '--'
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: digits, minimumFractionDigits: digits }).format(value)
-}
 
 export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, quality, stockQuality, manifest, runs, loading, error }: {
   date: string
@@ -141,7 +133,7 @@ export function QualityView({ date, setDate, limitUpScope, setLimitUpScope, qual
                 <tbody>
                   {pageRuns.map((run) => (
                     <tr key={run.run_id}>
-                      <td>{formatTime(run.started_at)}</td>
+                      <td>{formatShanghaiTime(run.started_at)}</td>
                       <td>{collectionRunLabel(run.snapshot_kind)}</td>
                       <td>{run.rank_type === 'stock' ? '个股' : BOARD_LABELS[run.rank_type as BoardType]}</td>
                       <td><span className={`run-status ${run.status}`}><span />{run.status === 'success' ? '成功' : run.status === 'partial' ? '部分完成' : run.status === 'failed' ? '失败' : run.status}</span></td>
@@ -166,17 +158,5 @@ function ArchiveManifestPanel({ manifest }: { manifest?: DailyArchiveManifest })
   const complete = manifest?.status === 'complete'
   const persisted = Boolean(manifest?.updated_at)
   const hash = manifest?.code_set_sha256 ? `${manifest.code_set_sha256.slice(0, 12)}…${manifest.code_set_sha256.slice(-8)}` : '--'
-  return <section className="manifest-panel"><div className="manifest-heading"><div><span className="type-tag">每日归档清单</span><strong className={complete ? 'ok-label' : 'warn-label'}>{complete ? <Check size={14} /> : <AlertTriangle size={14} />}{complete ? `完整 · v${manifest?.revision_no ?? 0}` : '待完成'}</strong></div><span>{manifest?.updated_at ? `更新 ${formatTime(manifest.updated_at)}` : '暂无清单'}</span></div><div className="manifest-stats"><div><span>代码集合</span><strong>{formatNumber(manifest?.code_count ?? 0)}</strong></div><div><span>集合摘要</span><code title={manifest?.code_set_sha256}>{hash}</code></div><div><span>解析口径</span><code>{manifest?.parser_version ?? '--'}</code></div></div>{!persisted ? <div className="manifest-pending"><Info size={13} />该交易日尚未生成归档清单</div> : manifest?.validation_errors?.length ? <div className="manifest-errors">{manifest.validation_errors.map((item, index) => <span key={`${index}-${item}`}><AlertTriangle size={13} />{item}</span>)}</div> : <div className="manifest-ok"><Check size={13} />资金归档清单校验通过</div>}</section>
-}
-
-function Pagination({ page, pages, setPage }: { page: number; pages: number; setPage: (value: number) => void }) {
-  return <nav className="pagination" aria-label="分页"><button type="button" title="上一页" aria-label="上一页" disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={15} /></button><span>{page} / {pages}</span><button type="button" title="下一页" aria-label="下一页" disabled={page >= pages} onClick={() => setPage(page + 1)}><ChevronRight size={15} /></button></nav>
-}
-
-function InlineNotice({ text }: { text: string }) {
-  return <div className="inline-notice error"><AlertTriangle size={15} />{text}</div>
-}
-
-function EmptyState({ icon, title, detail }: { icon: ReactNode; title: string; detail: string }) {
-  return <div className="empty-state">{icon}<strong>{title}</strong><span>{detail}</span></div>
+  return <section className="manifest-panel"><div className="manifest-heading"><div><span className="type-tag">每日归档清单</span><strong className={complete ? 'ok-label' : 'warn-label'}>{complete ? <Check size={14} /> : <AlertTriangle size={14} />}{complete ? `完整 · v${manifest?.revision_no ?? 0}` : '待完成'}</strong></div><span>{manifest?.updated_at ? `更新 ${formatShanghaiTime(manifest.updated_at)}` : '暂无清单'}</span></div><div className="manifest-stats"><div><span>代码集合</span><strong>{formatNumber(manifest?.code_count ?? 0)}</strong></div><div><span>集合摘要</span><code title={manifest?.code_set_sha256}>{hash}</code></div><div><span>解析口径</span><code>{manifest?.parser_version ?? '--'}</code></div></div>{!persisted ? <div className="manifest-pending"><Info size={13} />该交易日尚未生成归档清单</div> : manifest?.validation_errors?.length ? <div className="manifest-errors">{manifest.validation_errors.map((item, index) => <span key={`${index}-${item}`}><AlertTriangle size={13} />{item}</span>)}</div> : <div className="manifest-ok"><Check size={13} />资金归档清单校验通过</div>}</section>
 }

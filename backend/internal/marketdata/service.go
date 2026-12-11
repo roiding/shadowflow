@@ -109,8 +109,24 @@ func NewProviderSet(primary, backup interface{}, options Options) (*ProviderSet,
 // currently healthy. A cooling primary is skipped so the task goes straight to
 // its configured backup instead of burning the proxy preparation budget.
 func (s *ProviderSet) PrepareUpstreamRequests(ctx context.Context, purpose string, requests, concurrency int) error {
-	if s == nil || s.preparer == nil || !s.Klines.primaryHealthy() {
+	if s == nil || s.preparer == nil || !s.primaryHealthyForPurpose(purpose) {
 		return nil
 	}
 	return s.preparer.PrepareUpstreamRequests(ctx, purpose, requests, concurrency)
+}
+
+func (s *ProviderSet) primaryHealthyForPurpose(purpose string) bool {
+	switch purpose {
+	case "stock-kline":
+		return s.Klines != nil && s.Klines.primaryHealthy()
+	case "quotes":
+		return s.Quotes != nil && s.Quotes.primaryHealthy()
+	case "boards":
+		return s.BoardQuotes != nil && s.BoardQuotes.primaryHealthy()
+	case "daily-close", "end-of-day":
+		return s.DailyCloseQuotes != nil && s.DailyCloseQuotes.primaryHealthy() &&
+			s.BoardQuotes != nil && s.BoardQuotes.primaryHealthy()
+	default:
+		return true
+	}
 }

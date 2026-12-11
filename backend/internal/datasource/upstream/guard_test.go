@@ -144,3 +144,40 @@ func TestCanceledRateWaitDoesNotReserveFutureSlot(t *testing.T) {
 	}
 	_ = third.Body.Close()
 }
+
+func TestRateWaitReleasesMutexBeforeSleeping(t *testing.T) {
+	transport := &countingTransport{}
+	guard := New(&http.Client{Transport: transport}, Options{MaxConcurrency: 4, RatePerSecond: 2})
+	firstRequest, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.test/first", nil)
+	first, err := guard.Do(context.Background(), firstRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Body.Close()
+
+	slowCtx, slowCancel := context.WithCancel(context.Background())
+	defer slowCancel()
+	slowDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(slowCtx, http.MethodGet, "https://example.test/second", nil)
+		resp, doErr := guard.Do(slowCtx, req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		slowDone <- doErr
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	started := time.Now()
+	fastCtx, fastCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer fastCancel()
+	fastReq, _ := http.NewRequestWithContext(fastCtx, http.MethodGet, "https://example.test/third", nil)
+	if _, err := guard.Do(fastCtx, fastReq); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected fast deadline exceeded while sibling sleeps, got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 150*time.Millisecond {
+		t.Fatalf("rate mutex blocked fast caller for %s while sibling slept", elapsed)
+	}
+	slowCancel()
+	<-slowDone
+}

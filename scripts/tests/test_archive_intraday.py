@@ -59,6 +59,28 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "history"):
             archive.hot_floor(date(2027, 1, 4), 2, self.calendar)
 
+    def test_rolling_window_crosses_year_with_multi_year_covered_years_without_history(self):
+        self.calendar.write_text(json.dumps({
+            "covered_years": [2026, 2027],
+            "valid_through": "2027-12-31",
+            "holidays": ["2026-12-31", "2027-01-01"],
+            "workdays": [],
+        }))
+        self.assertEqual(archive.hot_floor(date(2027, 1, 4), 2, self.calendar), "2026-12-29")
+
+    def test_raw_response_query_uses_primary_key_range_scan(self):
+        self.make_current()
+        start_utc, end_utc = archive.shanghai_day_utc_bounds("2026-10-09")
+        with closing(sqlite3.connect(self.main)) as db:
+            plan = " ".join(
+                row[-1] for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT * FROM raw_response "
+                    "WHERE snapshot_kind='research_5m' AND snapshot_at>=? AND snapshot_at<?",
+                    (start_utc, end_utc),
+                )
+            )
+        self.assertIn("SEARCH", plan)
+
     def test_copy_verify_delete_and_provenance_round_trip(self):
         self.make_current()
         result = archive.archive(self.main, self.cold, "2026-10-12", apply=True)

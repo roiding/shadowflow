@@ -36,11 +36,11 @@ func collectStockKlineRange(cfg config.Config, from, to string) error {
 	if err != nil || fromDate.Format("2006-01-02") != from {
 		return fmt.Errorf("from must use YYYY-MM-DD")
 	}
-	toDate, err := time.ParseInLocation("2006-01-02 15:04", to+" 15:04", location)
+	toDate, err := time.ParseInLocation("2006-01-02", to, location)
 	if err != nil || toDate.Format("2006-01-02") != to {
 		return fmt.Errorf("to must use YYYY-MM-DD")
 	}
-	store, err := sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 	if err != nil {
 		return err
 	}
@@ -62,12 +62,19 @@ func collectStockKlineRange(cfg config.Config, from, to string) error {
 	}
 	client := eastmoney.NewClient(cfg.UpstreamBaseURL, upstreamResult.Client, cfg.PageSize).
 		WithQuoteBaseURLs(cfg.QuoteBaseURLs).WithUpstreamGuard(upstreamResult.Guard)
-	marketProviders, err := marketdata.NewProviderSet(client, thsquote.NewClient("", &http.Client{Timeout: 20 * time.Second}),
+	thsQuoteClient := &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	marketProviders, err := marketdata.NewProviderSet(client, thsquote.NewClient("", thsQuoteClient),
 		marketdata.Options{Cooldown: cfg.MarketProviderCooldown, Logger: logger})
 	if err != nil {
 		return err
 	}
 	service := collector.New(client, store, logger).
+		WithAllowMissingQuotes(cfg.AllowMissingQuotes).
 		WithStockQuoteSource(marketProviders.DailyCloseQuotes).
 		WithBoardQuoteSource(marketProviders.BoardQuotes).
 		WithStockKlineSource(marketProviders.Klines).

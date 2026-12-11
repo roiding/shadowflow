@@ -186,12 +186,3 @@ AND attempt_count>=max_attempts`, timestamp, timestamp); err != nil {
 	}
 	return nil
 }
-
-func (s *Store) SumJobAttempts(ctx context.Context, kind, tradeDate string) (int, error) {
-	var total int
-	if err := s.writeDB().QueryRowContext(ctx, `SELECT COALESCE(SUM(attempt_count),0) FROM scheduled_job
-WHERE kind=? AND trade_date=?`, kind, tradeDate).Scan(&total); err != nil {
-		return 0, fmt.Errorf("sum scheduled job attempts: %w", err)
-	}
-	return total, nil
-}

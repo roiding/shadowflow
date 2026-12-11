@@ -7,6 +7,20 @@ declare const process: { env: Record<string, string | undefined> }
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
+            return 'vendor-echarts'
+          }
+          if (id.includes('node_modules/pinyin-pro')) {
+            return 'vendor-pinyin'
+          }
+        },
+      },
+    },
+  },
   server: {
     // Bind to localhost by default: the proxy below reaches the backend's
     // loopback port, so exposing the dev server on 0.0.0.0 would let anyone

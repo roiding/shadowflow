@@ -120,9 +120,63 @@ class NativeRebuildTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM daily_feature_set").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM daily_feature").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM future_return_label").fetchone()[0], 0)
+            manifest = db.execute(
+                "SELECT status,stock_kline_rows,expected_stock_kline_rows,kline_source_counts_json,validation_errors_json "
+                "FROM daily_archive_manifest WHERE trade_date='2026-11-13'"
+            ).fetchone()
+            self.assertEqual(manifest, ("complete", 48, 48, '{"ths_kline_5m_actual":1}', "[]"))
         # A repeated reset after prices were published must not erase them.
         self.assertEqual(rebuild.reset(self.state, self.config, self.root / "missing.tar")["status"], "already_reset")
         self.assertEqual(rebuild.apply_cached(self.state, self.directory, self.config)["new_rows_written"], 0)
+
+    def test_keepalive_connection_reused_and_never_retries_claimed_stock(self):
+        self.state.execute("INSERT INTO stock_request(market,code) VALUES (0,'000002')")
+        self.state.commit()
+        created = []
+
+        class FakeResponse:
+            status = 200
+            will_close = False
+
+            def __init__(self, code):
+                self._body = json.dumps(payload(code=code)).encode()
+
+            def read(self, _limit=None):
+                return self._body
+
+        class FakeConn:
+            def __init__(self, host, timeout=None):
+                self.host = host
+                self.timeout = timeout
+                self.sock = None
+                self.requests = []
+                self.closed = False
+                created.append(self)
+
+            def request(self, method, path, body=None, headers=None):
+                code = json.loads(body.decode())["code_list"][0]["codes"][0]
+                self.requests.append(code)
+                self.sock = object()
+                if code == "000002":
+                    raise ConnectionResetError("peer reset")
+                self._last_code = code
+
+            def getresponse(self):
+                return FakeResponse(self._last_code)
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        with mock.patch.object(rebuild.http.client, "HTTPSConnection", FakeConn), \
+                mock.patch.object(rebuild, "_socket_closed_or_dirty", return_value=False):
+            summary = rebuild.fetch(self.state, self.directory, self.config, workers=1, interval=0.0)
+        self.assertEqual(summary, {"fetched": 1, "failed": 1, "new_attempts": 2})
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].requests, ["000001", "000002"])
+        self.assertTrue(created[0].closed)
+        statuses = dict(self.state.execute("SELECT code,status FROM stock_request").fetchall())
+        self.assertEqual(statuses, {"000001": "fetched", "000002": "failed"})
 
     def test_failed_requests_and_successful_probes_are_not_sent_again(self):
         fake_result = {"fetched_at": rebuild.stamp(), "sha256": "abc", "summary": {"first_date": "2026-01-14"}}

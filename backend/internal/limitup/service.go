@@ -21,12 +21,20 @@ func (service *Service) load(ctx context.Context, query Query) (Query, Coverage,
 	if err != nil {
 		return Query{}, Coverage{}, Dataset{}, err
 	}
-	dataset, err := service.reader.ReadLimitUpWindow(ctx, fromDate, query.AsOf, query.Scope)
+	coverage, dataset, err := service.loadNormalized(ctx, query, fromDate)
 	if err != nil {
 		return Query{}, Coverage{}, Dataset{}, err
 	}
+	return query, coverage, dataset, nil
+}
+
+func (service *Service) loadNormalized(ctx context.Context, query Query, fromDate string) (Coverage, Dataset, error) {
+	dataset, err := service.reader.ReadLimitUpWindow(ctx, fromDate, query.AsOf, query.Scope)
+	if err != nil {
+		return Coverage{}, Dataset{}, err
+	}
 	if err := validateDataset(ctx, dataset, fromDate, query.AsOf); err != nil {
-		return Query{}, Coverage{}, Dataset{}, err
+		return Coverage{}, Dataset{}, err
 	}
 	sort.Slice(dataset.Days, func(left, right int) bool { return dataset.Days[left].TradeDate < dataset.Days[right].TradeDate })
 	coverage := Coverage{
@@ -37,7 +45,7 @@ func (service *Service) load(ctx context.Context, query Query) (Query, Coverage,
 		coverage.FirstDate = dataset.Days[0].TradeDate
 		coverage.LatestDate = dataset.Days[len(dataset.Days)-1].TradeDate
 	}
-	return query, coverage, dataset, nil
+	return coverage, dataset, nil
 }
 
 func validateDataset(ctx context.Context, dataset Dataset, fromDate, asOf string) error {
@@ -88,7 +96,15 @@ func validateDataset(ctx context.Context, dataset Dataset, fromDate, asOf string
 }
 
 func (service *Service) Overview(ctx context.Context, query Query) (Overview, error) {
-	_, coverage, dataset, err := service.load(ctx, query)
+	normalized, fromDate, err := NormalizeQuery(query)
+	if err != nil {
+		return Overview{}, err
+	}
+	return service.OverviewNormalized(ctx, normalized, fromDate)
+}
+
+func (service *Service) OverviewNormalized(ctx context.Context, query Query, fromDate string) (Overview, error) {
+	coverage, dataset, err := service.loadNormalized(ctx, query, fromDate)
 	if err != nil {
 		return Overview{}, err
 	}
@@ -142,7 +158,18 @@ func (service *Service) Analyze(ctx context.Context, query Query, code string) (
 	if !ValidCode(code) {
 		return Analysis{}, fmt.Errorf("%w: stock code must contain six digits", ErrInvalid)
 	}
-	query, coverage, dataset, err := service.load(ctx, query)
+	normalized, fromDate, err := NormalizeQuery(query)
+	if err != nil {
+		return Analysis{}, err
+	}
+	return service.AnalyzeNormalized(ctx, normalized, fromDate, code)
+}
+
+func (service *Service) AnalyzeNormalized(ctx context.Context, query Query, fromDate, code string) (Analysis, error) {
+	if !ValidCode(code) {
+		return Analysis{}, fmt.Errorf("%w: stock code must contain six digits", ErrInvalid)
+	}
+	coverage, dataset, err := service.loadNormalized(ctx, query, fromDate)
 	if err != nil {
 		return Analysis{}, err
 	}

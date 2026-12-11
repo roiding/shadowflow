@@ -140,6 +140,16 @@ AND current.relation_scope=stage.relation_scope WHERE stage.run_id=? AND current
 			return result, err
 		}
 		if currentOnly == 0 && stageOnly == 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_current
+(stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
+relation_source,relation_scope,since_date,detected_at,raw_data)
+SELECT stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
+relation_source,relation_scope,?,detected_at,raw_data FROM stock_board_relation_stage WHERE run_id=? AND true
+ON CONFLICT(stock_code,board_code,relation_source,relation_scope) DO UPDATE SET
+stock_market=excluded.stock_market,stock_name=excluded.stock_name,board_name=excluded.board_name,
+board_type=excluded.board_type,source_order=excluded.source_order,detected_at=excluded.detected_at,raw_data=excluded.raw_data`, tradeDate, runID); err != nil {
+				return result, err
+			}
 			finishedAt := time.Now().UTC()
 			if _, err := tx.ExecContext(ctx, `UPDATE relation_sync_run SET status='success',lease_until=NULL,board_count=?,relation_count=?,
 added_count=0,removed_count=0,baseline_built=0,finished_at=?,duration_ms=?,error_code='',error_message=''
@@ -157,9 +167,10 @@ WHERE run_id=?`, boardCount, result.RelationCount, formatTimestamp(finishedAt), 
 			}
 			return result, nil
 		}
-		// A same-day retry must replace that day's net change set. Restore the
-		// state that existed before the earlier attempt, then compare the new
-		// complete scan against it.
+		// A same-day retry with a different membership set must replace that
+		// day's net change set. Restore the state that existed before the
+		// earlier attempt (preserving historical since_date), then compare the
+		// new complete scan against it.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_current
 WHERE EXISTS (SELECT 1 FROM stock_board_relation_change change
 WHERE change.effective_date=? AND change.change_type='added'
@@ -172,9 +183,21 @@ AND change.relation_scope=stock_board_relation_current.relation_scope)`, tradeDa
 		if _, err := tx.ExecContext(ctx, `INSERT INTO stock_board_relation_current
 (stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
 relation_source,relation_scope,since_date,detected_at,raw_data)
-SELECT stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
-relation_source,relation_scope,effective_date,detected_at,raw_data
-FROM stock_board_relation_change WHERE effective_date=? AND change_type='removed'
+SELECT change.stock_code,change.stock_market,change.stock_name,change.board_code,change.board_name,change.board_type,change.source_order,
+change.relation_source,change.relation_scope,
+COALESCE(
+    (SELECT max(prev.effective_date) FROM stock_board_relation_change prev
+     WHERE prev.effective_date<change.effective_date AND prev.change_type='added'
+       AND prev.stock_code=change.stock_code AND prev.board_code=change.board_code
+       AND prev.relation_source=change.relation_source AND prev.relation_scope=change.relation_scope),
+    (SELECT max(base.baseline_date) FROM stock_board_relation_baseline base
+     WHERE base.baseline_date<=change.effective_date
+       AND base.stock_code=change.stock_code AND base.board_code=change.board_code
+       AND base.relation_source=change.relation_source AND base.relation_scope=change.relation_scope),
+    change.effective_date
+),
+change.detected_at,change.raw_data
+FROM stock_board_relation_change AS change WHERE change.effective_date=? AND change.change_type='removed'
 ON CONFLICT(stock_code,board_code,relation_source,relation_scope) DO UPDATE SET
 stock_market=excluded.stock_market,stock_name=excluded.stock_name,board_name=excluded.board_name,
 board_type=excluded.board_type,source_order=excluded.source_order,detected_at=excluded.detected_at,
@@ -469,8 +492,9 @@ func (s *Store) StockBoardRelationsBatch(ctx context.Context, stockCodes []strin
 // CurrentBoardMembershipStats returns the current stored board breadth used
 // only to weight Eastmoney fallback labels. It does not scan upstream.
 func (s *Store) CurrentBoardMembershipStats(ctx context.Context) (map[string]int, int, error) {
-	rows, err := s.reader.QueryContext(ctx, `SELECT board_type,board_code,count(DISTINCT stock_code)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT board_type,board_code,count(DISTINCT stock_code)
 FROM stock_board_relation_current
+WHERE NOT (stock_market=0 AND stock_code LIKE '92%')
 GROUP BY board_type,board_code`)
 	if err != nil {
 		return nil, 0, err
@@ -492,7 +516,8 @@ GROUP BY board_type,board_code`)
 		return nil, 0, err
 	}
 	var documents int
-	if err := s.reader.QueryRowContext(ctx, `SELECT count(DISTINCT stock_code) FROM stock_board_relation_current`).Scan(&documents); err != nil {
+	if err := s.readDB().QueryRowContext(ctx, `SELECT count(DISTINCT stock_code) FROM stock_board_relation_current
+WHERE NOT (stock_market=0 AND stock_code LIKE '92%')`).Scan(&documents); err != nil {
 		return nil, 0, err
 	}
 	return counts, documents, nil

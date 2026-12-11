@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/roiding/shadowflow/internal/graymarket"
+	"github.com/roiding/shadowflow/internal/tradingcalendar"
 )
 
 type slowSource struct {
@@ -151,5 +152,57 @@ func TestCacheTrimsTemporaryOverflowAfterRefreshesFinish(t *testing.T) {
 			t.Fatalf("cache did not return to its entry limit: count=%d refreshing=%v", count, refreshing)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCacheTTLHonorsAfternoonOpenAndHolidayCalendar(t *testing.T) {
+	calendar, err := tradingcalendar.NewCalendar([]string{"2026-10-01"}, nil, "2026-12-31")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewCache(failingSource{}, slog.New(slog.NewTextHandler(io.Discard, nil))).WithCalendar(calendar)
+
+	afternoonOpen := time.Date(2026, 10, 8, 13, 0, 0, 0, cache.location)
+	if got := cache.ttl(afternoonOpen); got != cache.tradingTTL {
+		t.Fatalf("13:00 on trading day ttl=%s, want %s", got, cache.tradingTTL)
+	}
+	holiday := time.Date(2026, 10, 1, 13, 0, 0, 0, cache.location)
+	if got := cache.ttl(holiday); got != cache.idleTTL {
+		t.Fatalf("exchange holiday ttl=%s, want %s", got, cache.idleTTL)
+	}
+}
+
+func TestCacheClonesReturnedSlicesAndSkipsEvictedRefreshResults(t *testing.T) {
+	source := &slowSource{release: make(chan struct{})}
+	cache := NewCache(source, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cache.Snapshot(graymarket.BoardIndustry, "evicted", nil)
+	cache.mu.Lock()
+	delete(cache.entries, "industry:evicted")
+	cache.mu.Unlock()
+	close(source.release)
+	time.Sleep(20 * time.Millisecond)
+	cache.mu.Lock()
+	_, resurrected := cache.entries["industry:evicted"]
+	cache.mu.Unlock()
+	if resurrected {
+		t.Fatal("evicted entry was resurrected by in-flight refresh")
+	}
+
+	cache.Snapshot(graymarket.BoardIndustry, "BK002", nil)
+	deadline := time.Now().Add(time.Second)
+	for {
+		first, status := cache.Snapshot(graymarket.BoardIndustry, "BK002", nil)
+		if status == StatusReady {
+			first.Quotes[0].StockCode = "MUTATED"
+			second, _ := cache.Snapshot(graymarket.BoardIndustry, "BK002", nil)
+			if second.Quotes[0].StockCode != "000001" {
+				t.Fatalf("caller mutated cached quotes slice: %+v", second.Quotes)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cache did not become ready: %s", status)
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }

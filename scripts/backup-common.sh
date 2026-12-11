@@ -37,3 +37,26 @@ automatic_backup_prefix() {
     (*) return 1 ;;
   esac
 }
+
+acquire_fd_flock() {
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import fcntl, os, pathlib, sys, time
+fd = int(sys.argv[1])
+main_path = pathlib.Path(sys.argv[2])
+timeout = float(sys.argv[3])
+message = sys.argv[4]
+if os.geteuid() == 0:
+    owner = main_path.stat() if main_path.exists() else main_path.parent.stat()
+    os.fchown(fd, owner.st_uid, owner.st_gid)
+deadline = time.monotonic() + timeout
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.stderr.write(message + "\n")
+            sys.exit(1)
+        time.sleep(0.2)
+PY
+}

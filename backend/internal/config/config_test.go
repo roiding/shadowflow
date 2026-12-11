@@ -50,14 +50,18 @@ func TestLoadLimitUpArchiveDisabledByDefault(t *testing.T) {
 	}
 }
 
-func TestLoadSQLiteReadConnsDefaultsToOne(t *testing.T) {
+func TestLoadSQLiteReadConnsAndRequestTimeoutDefaults(t *testing.T) {
 	t.Setenv("SHADOWFLOW_SQLITE_READ_CONNS", "")
+	t.Setenv("SHADOWFLOW_REQUEST_TIMEOUT_SECONDS", "")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.SQLiteReadConns != 1 {
-		t.Fatalf("SQLiteReadConns=%d, want 1", cfg.SQLiteReadConns)
+	if cfg.SQLiteReadConns != 4 {
+		t.Fatalf("SQLiteReadConns=%d, want 4", cfg.SQLiteReadConns)
+	}
+	if cfg.RequestTimeout != 12*time.Second {
+		t.Fatalf("RequestTimeout=%s, want 12s", cfg.RequestTimeout)
 	}
 }
 
@@ -172,36 +176,27 @@ func TestLoadPropagatesSecurityAndConcurrencyOptions(t *testing.T) {
 func TestLoadProxyPoolOptions(t *testing.T) {
 	t.Setenv("SHADOWFLOW_PROXY_POOL_URL", " https://pool.example/proxies ")
 	t.Setenv("SHADOWFLOW_PROXY_POOL_TOKEN", " token ")
-	t.Setenv("SHADOWFLOW_PROXY_POOL_REFRESH_SECONDS", "120")
 	t.Setenv("SHADOWFLOW_PROXY_POOL_REQUEST_TIMEOUT_SECONDS", "4")
 	t.Setenv("SHADOWFLOW_PROXY_POOL_MAX_ATTEMPTS", "5")
-	t.Setenv("SHADOWFLOW_PROXY_POOL_FAILURE_LIMIT", "3")
 	t.Setenv("SHADOWFLOW_PROXY_POOL_COOLDOWN_SECONDS", "45")
 	t.Setenv("SHADOWFLOW_PROXY_POOL_DIRECT_FALLBACK", "true")
 	t.Setenv("SHADOWFLOW_PROXY_POOL_PROTOCOLS", " http,socks5 ")
-	t.Setenv("SHADOWFLOW_PROXY_POOL_STRATEGY", "random")
-	t.Setenv("SHADOWFLOW_PROXY_POOL_MAX_PROXIES", "20")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.ProxyPoolURL != "https://pool.example/proxies" || cfg.ProxyPoolToken != "token" ||
-		cfg.ProxyPoolRefreshEvery != 2*time.Minute || cfg.ProxyPoolRequestTimeout != 4*time.Second ||
-		cfg.ProxyPoolMaxAttempts != 5 || cfg.ProxyPoolFailureLimit != 3 ||
+		cfg.ProxyPoolRequestTimeout != 4*time.Second ||
+		cfg.ProxyPoolMaxAttempts != 5 ||
 		cfg.ProxyPoolCooldown != 45*time.Second || !cfg.ProxyPoolDirectFallback ||
-		len(cfg.ProxyPoolProtocols) != 2 || cfg.ProxyPoolStrategy != "random" || cfg.ProxyPoolMaxProxies != 20 {
+		len(cfg.ProxyPoolProtocols) != 2 {
 		t.Fatalf("unexpected proxy options: %+v", cfg)
 	}
 
-	t.Setenv("SHADOWFLOW_PROXY_POOL_REFRESH_SECONDS", "1")
+	t.Setenv("SHADOWFLOW_PROXY_POOL_REQUEST_TIMEOUT_SECONDS", "0")
 	if _, err := Load(); err == nil {
-		t.Fatal("expected invalid refresh interval to be rejected")
-	}
-	t.Setenv("SHADOWFLOW_PROXY_POOL_REFRESH_SECONDS", "120")
-	t.Setenv("SHADOWFLOW_PROXY_POOL_STRATEGY", "least-recently-used")
-	if _, err := Load(); err == nil {
-		t.Fatal("expected unsupported strategy to be rejected")
+		t.Fatal("expected invalid proxy pool request timeout to be rejected")
 	}
 }
 

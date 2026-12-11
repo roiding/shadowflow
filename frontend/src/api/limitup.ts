@@ -1,15 +1,8 @@
 import type { components } from './schema'
 
 export type LimitUpCoverage = components['schemas']['LimitUpCoverage']
-export interface LimitUpCountCorrection {
-  reason: 'broken_down_summary_undercount'
-  source_broken_count: number
-  source_touched_count: number
-  codes: string[]
-}
-export type LimitUpDay = components['schemas']['LimitUpDay'] & {
-  count_correction?: LimitUpCountCorrection
-}
+export type LimitUpCountCorrection = components['schemas']['LimitUpCountCorrection']
+export type LimitUpDay = components['schemas']['LimitUpDay']
 export type LimitUpStock = components['schemas']['LimitUpStock']
 export type LimitUpOverview = components['schemas']['LimitUpOverview']
 export type LimitUpEvent = components['schemas']['LimitUpEvent'] & {
@@ -38,9 +31,7 @@ export type LimitUpThemeTag = components['schemas']['LimitUpThemeTag']
 export type LimitUpThemeCluster = components['schemas']['LimitUpThemeCluster']
 export type LimitUpThemeLink = components['schemas']['LimitUpThemeLink']
 export type LimitUpThemeAnalysis = components['schemas']['LimitUpThemeAnalysis']
-export type LimitUpArchiveQuality = Omit<components['schemas']['LimitUpArchiveQuality'], 'day'> & {
-  day: LimitUpDay | null
-}
+export type LimitUpArchiveQuality = components['schemas']['LimitUpArchiveQuality']
 
 export const LIMIT_UP_SCOPE_OPTIONS = [
   { value: '', label: '后端默认范围' },

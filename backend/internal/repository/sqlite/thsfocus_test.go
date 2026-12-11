@@ -105,7 +105,7 @@ func TestThsFocusScopeIsolationAtomicReplacementAndProvenance(testingT *testing.
 	}
 }
 
-func TestThsThemeStockMigrationBackfillsExistingSnapshots(t *testing.T) {
+func TestDropLegacyThsThemeStockMigrationRemovesObsoleteTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shadowflow.db")
 	store, err := Open(path)
 	if err != nil {
@@ -114,10 +114,10 @@ func TestThsThemeStockMigrationBackfillsExistingSnapshots(t *testing.T) {
 	if err := store.SaveThsFocus(context.Background(), focusTestSnapshot()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec(`DELETE FROM ths_theme_stock_day`); err != nil {
+	if _, err := store.db.Exec(`CREATE TABLE ths_theme_stock_day (trade_date TEXT)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec(`DELETE FROM database_maintenance WHERE name='ths_theme_stock_v1'`); err != nil {
+	if _, err := store.db.Exec(`DELETE FROM database_maintenance WHERE name='drop_ths_theme_stock_v1'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -128,11 +128,11 @@ func TestThsThemeStockMigrationBackfillsExistingSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	var rows int
-	if err := reopened.reader.QueryRow(`SELECT count(*) FROM ths_theme_stock_day`).Scan(&rows); err != nil {
+	var exists int
+	if err := reopened.readDB().QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ths_theme_stock_day')`).Scan(&exists); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 2 {
-		t.Fatalf("expected migration to backfill two usable rows, got %d", rows)
+	if exists != 0 {
+		t.Fatalf("expected legacy ths_theme_stock_day table to be dropped")
 	}
 }

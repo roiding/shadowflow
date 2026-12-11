@@ -66,6 +66,9 @@ if pgrep -x shadowflow >/dev/null 2>&1; then
   echo "stop the shadowflow service before restoring" >&2
   exit 1
 fi
+exec 8>>"${database_path}.service.lock" 9>>"${database_path}.archive.lock"
+acquire_fd_flock 8 "$database_path" 0 "stop the service/collectors using this database before restoring"
+acquire_fd_flock 9 "$database_path" 0 "another storage maintenance operation is running"
 if [ -f "$database_path" ]; then
   safety_copy="$(mktemp "${database_path}.pre-restore-$(date '+%Y%m%d-%H%M%S').XXXXXX")"
   cp -p "$database_path" "$safety_copy"
@@ -75,4 +78,5 @@ if [ -f "$database_path" ]; then
 fi
 mv "$restore_path" "$database_path"
 rm -f "$database_path-shm" "$database_path-wal"
+rm -f "${database_path}.restore-in-progress"
 echo "$database_path"

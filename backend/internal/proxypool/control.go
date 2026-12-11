@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -228,4 +229,15 @@ func durationSeconds(duration time.Duration) int64 {
 
 func workerSessionID(prefix string, workerID int, scope validationScope) string {
 	return prefix + "-" + strconv.Itoa(workerID) + "-" + fingerprint(scope.Mode, scope.Target)[:16]
+}
+
+func readLimited(reader io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, errors.New("response exceeds size limit")
+	}
+	return body, nil
 }

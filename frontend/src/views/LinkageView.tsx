@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -15,8 +15,6 @@ import {
 
 import { api } from '../api/client'
 import { MetricHint } from '../MetricHint'
-import { ThsFocusPanel } from '../ThsFocusPanel'
-import { TodayCorePanel } from '../TodayCorePanel'
 import type {
   LimitUpCoverage,
   LimitUpDay,
@@ -46,6 +44,13 @@ import {
   type LinkageContext,
 } from '../linkageNavigation'
 import './linkage.css'
+
+const LazyThsFocusPanel = lazy(() =>
+  import('../ThsFocusPanel').then((module) => ({ default: module.ThsFocusPanel })),
+)
+const LazyTodayCorePanel = lazy(() =>
+  import('../TodayCorePanel').then((module) => ({ default: module.TodayCorePanel })),
+)
 
 const LOOKBACK_OPTIONS = [30, 90, 180, 365] as const
 const MIN_OVERLAP_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const
@@ -102,6 +107,7 @@ export function LinkageView({
   const [directSearchOpen, setDirectSearchOpen] = useState(false)
   const [candidatePickerOpen, setCandidatePickerOpen] = useState(false)
   const [todayCoreOpen, setTodayCoreOpen] = useState(false)
+  const [auxiliaryOpen, setAuxiliaryOpen] = useState(false)
   const todayCoreReturnRef = useRef<HTMLButtonElement>(null)
   const [relationPage, setRelationPage] = useState<number>(1)
   const [themePage, setThemePage] = useState<number>(1)
@@ -145,6 +151,11 @@ export function LinkageView({
   })
 
   const noEventFound = isNoEventError(stockQuery.error)
+  const trimmedDirectInput = directStockInput.trim()
+  const needsDirectSearchOverview =
+    directSearchOpen &&
+    trimmedDirectInput.length > 0 &&
+    trimmedDirectInput !== context.stockCode
 
   const overviewQuery = useQuery({
     queryKey: ['limit-up-overview', asOfDate, lookbackDays, marketScope],
@@ -160,7 +171,7 @@ export function LinkageView({
     enabled:
       !authRequired &&
       Boolean(asOfDate) &&
-      (needsInitialCandidates || candidatePickerOpen || noEventFound || directStockInput.trim().length > 0) &&
+      (needsInitialCandidates || candidatePickerOpen || noEventFound || needsDirectSearchOverview) &&
       !stockQuery.isFetching,
     refetchInterval: false,
   })
@@ -1436,7 +1447,15 @@ export function LinkageView({
                 )}
               </section>
 
-              <details className="linkage-auxiliary" aria-labelledby="linkage-auxiliary-heading">
+              <details
+                className="linkage-auxiliary"
+                aria-labelledby="linkage-auxiliary-heading"
+                onToggle={(event) => {
+                  if (event.currentTarget.open) {
+                    setAuxiliaryOpen(true)
+                  }
+                }}
+              >
                 <summary>
                   <span>
                     <strong id="linkage-auxiliary-heading">题材与连板补充</strong>
@@ -1445,13 +1464,17 @@ export function LinkageView({
                   <span className="linkage-auxiliary-action">展开</span>
                 </summary>
                 <div className="linkage-auxiliary-body">
-                  <ThsFocusPanel
-                    tradeDate={analysisData.coverage.latest_date || asOfDate}
-                    scope={marketScope}
-                    stockCode={selectedStockCode}
-                    authRequired={authRequired}
-                    nested
-                  />
+                  {auxiliaryOpen && (
+                    <Suspense fallback={<div className="loading-block">正在加载题材与连板补充…</div>}>
+                      <LazyThsFocusPanel
+                        tradeDate={analysisData.coverage.latest_date || asOfDate}
+                        scope={marketScope}
+                        stockCode={selectedStockCode}
+                        authRequired={authRequired}
+                        nested
+                      />
+                    </Suspense>
+                  )}
                 </div>
               </details>
             </>
@@ -1460,18 +1483,20 @@ export function LinkageView({
       )}
 
       {todayCoreOpen && (
-        <TodayCorePanel
-          authRequired={authRequired}
-          defaultDays={lookbackDays}
-          defaultScope={marketScope}
-          onClose={() => setTodayCoreOpen(false)}
-          returnFocusRef={todayCoreReturnRef}
-          onOpenStock={(code, name) => {
-            setTodayCoreOpen(false)
-            onContextChange({ ...context, stockCode: code, stockName: name })
-          }}
-          onOpenQuality={onOpenQuality}
-        />
+        <Suspense fallback={null}>
+          <LazyTodayCorePanel
+            authRequired={authRequired}
+            defaultDays={lookbackDays}
+            defaultScope={marketScope}
+            onClose={() => setTodayCoreOpen(false)}
+            returnFocusRef={todayCoreReturnRef}
+            onOpenStock={(code, name) => {
+              setTodayCoreOpen(false)
+              onContextChange({ ...context, stockCode: code, stockName: name })
+            }}
+            onOpenQuality={onOpenQuality}
+          />
+        </Suspense>
       )}
     </section>
   )

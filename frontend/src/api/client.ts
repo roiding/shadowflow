@@ -6,7 +6,7 @@ import type { ThsFocusPayload } from './thsfocus'
 import { relationChangesParams } from './relations'
 import type { RelationChangesMeta, RelationChangeInfo, RelationSyncStatusPayload, RelationSyncStatusMeta } from './relations'
 import { limitUpQualityParams } from './limitup'
-import type { ApiEnvelope, ArchiveRevision, BoardQuoteMeta, BoardStockQuote, CollectionRun, DailyFeature, FutureReturnLabel, FocusResult, FocusScanRequest, PageMeta, QualityMeta, QualitySummary, RankRecord, RankType, StockResearchPoint, SystemStatus } from './types'
+import type { ApiEnvelope, BoardQuoteMeta, BoardStockQuote, CollectionRun, FocusResult, FocusScanRequest, PageMeta, QualityMeta, QualitySummary, RankRecord, RankType, SystemStatus } from './types'
 
 const REQUEST_TIMEOUT_MS = 25_000
 const SCAN_TIMEOUT_MS = 35_000
@@ -115,27 +115,6 @@ export const api = {
       return request<RankRecord[], PageMeta>(`/api/v1/ranks/daily-close?${params}`, { signal })
     }),
   quality: (date: string, signal?: AbortSignal) => request<QualitySummary[], QualityMeta>(`/api/v1/research/quality?trade_date=${date}`, { signal }),
-  revisions: (date: string) => request<ArchiveRevision[], { trade_date: string; count: number; current_revision_id?: string }>(`/api/v1/research/revisions?trade_date=${date}`),
-  features: (date: string, type?: RankType, revisionId?: string) => {
-    const params = new URLSearchParams({ trade_date: date })
-    if (type) params.set('type', type)
-    if (revisionId) params.set('revision_id', revisionId)
-    return request<DailyFeature[], components['schemas']['DailyFeatureMeta']>(`/api/v1/research/features?${params}`)
-  },
-  labels: (date: string, horizon?: number, type?: RankType, revisionId?: string, targetRevisionId?: string, includeUnqualified = false) => {
-    const params = new URLSearchParams({ trade_date: date })
-    if (horizon) params.set('horizon', String(horizon))
-    if (type) params.set('type', type)
-    if (revisionId) params.set('revision_id', revisionId)
-    if (targetRevisionId) params.set('target_revision_id', targetRevisionId)
-    if (includeUnqualified) params.set('include_unqualified', 'true')
-    return request<FutureReturnLabel[], components['schemas']['FutureLabelMeta']>(`/api/v1/research/labels?${params}`)
-  },
-  stockResearch: (code: string, date: string, revisionId?: string) => {
-    const params = new URLSearchParams({ trade_date: date })
-    if (revisionId) params.set('revision_id', revisionId)
-    return request<StockResearchPoint[], components['schemas']['StockResearchMeta']>(`/api/v1/stocks/${encodeURIComponent(code)}/research-5m?${params}`)
-  },
   runs: (date: string, signal?: AbortSignal) => request<CollectionRun[]>(`/api/v1/collection-runs?trade_date=${date}&limit=120`, { signal }),
   status: (signal?: AbortSignal) => request<SystemStatus>('/api/v1/system/status', { signal }),
   // Validates a candidate token without persisting it: the Token Gate must
@@ -143,7 +122,6 @@ export const api = {
   // observe the unverified token mid-flight and unmount the gate.
   validateToken: (token: string) => request<SystemStatus>('/api/v1/system/status', { headers: { Authorization: `Bearer ${token}` } }),
   tradingDays: (from: string, to: string, signal?: AbortSignal) => request<string[]>(`/api/v1/trading-days?from=${from}&to=${to}`, { signal }),
-  threeDayFocus: (asOf: string) => request<FocusResult>(`/api/v1/focus/three-day?as_of=${asOf}`),
   focusScan: (scan: FocusScanRequest) => request<FocusResult>('/api/v1/focus/scan', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(scan),
   }, SCAN_TIMEOUT_MS),

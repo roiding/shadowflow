@@ -408,6 +408,44 @@ func TestLatestTradingDayUsesPreviousWeekdayOnWeekend(t *testing.T) {
 		!strings.Contains(response.Body.String(), `"proxy_pool":{"enabled":false`) {
 		t.Fatalf("status response did not expose latest trading day: status=%d body=%s", response.Code, response.Body.String())
 	}
+	closeAt := time.Date(2026, 8, 14, 15, 0, 0, 0, server.location)
+	if err := store.SaveDailyClose(context.Background(), "status-concept-close", graymarket.RankSnapshot{
+		RequestedDate: "20260814", TradeDate: "2026-08-14", RankType: graymarket.RankConcept, SnapshotAt: closeAt,
+		Records: []graymarket.RankRecord{{
+			TradeDate: "2026-08-14", SnapshotAt: closeAt, RankType: graymarket.RankConcept,
+			Rank: 1, Code: "BK001", Name: "concept", QuoteAvailable: true, FetchedAt: closeAt,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveDailyClose(context.Background(), "status-close", graymarket.RankSnapshot{
+		RequestedDate: "20260814", TradeDate: "2026-08-14", RankType: graymarket.RankStock, SnapshotAt: closeAt,
+		Records: []graymarket.RankRecord{{
+			TradeDate: "2026-08-14", SnapshotAt: closeAt, RankType: graymarket.RankStock,
+			Rank: 1, Code: "000001", Name: "one", QuoteAvailable: true, FetchedAt: closeAt,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	withClose := httptest.NewRecorder()
+	server.Handler().ServeHTTP(withClose, httptest.NewRequest(http.MethodGet, "/api/v1/system/status", nil))
+	if withClose.Code != http.StatusOK || !strings.Contains(withClose.Body.String(), `"daily_close_as_of":"2026-08-14"`) {
+		t.Fatalf("status response missing daily_close_as_of: status=%d body=%s", withClose.Code, withClose.Body.String())
+	}
+	for _, invalid := range []string{
+		"/api/v1/boards/industry/BK001/intraday?trade_date=2026-08-14&interval=1d",
+		"/api/v1/boards/industry/BK001/trend?from=2026-08-14&to=2026-08-14&interval=1d",
+		"/api/v1/research/export?type=industry&code=BK001&from=2026-08-14&to=2026-08-14&format=json",
+		"/api/v1/collection-runs?trade_date=2026-08-14&limit=abc",
+		"/api/v1/collection-runs?trade_date=2026-08-14&limit=0",
+		"/api/v1/collection-runs?trade_date=2026-08-14&limit=501",
+	} {
+		bad := httptest.NewRecorder()
+		server.Handler().ServeHTTP(bad, httptest.NewRequest(http.MethodGet, invalid, nil))
+		if bad.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d (%s)", invalid, bad.Code, bad.Body.String())
+		}
+	}
 }
 
 func TestIntradayMetaIdentifiesMinuteAndArchivedSeries(t *testing.T) {

@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
-from storage_common import (distinct_paths, read_only, storage_lock,
+from storage_common import (distinct_paths, read_only, shanghai_day_utc_bounds, storage_lock,
                             sync_directory, sync_file, validate_database)
 
 
@@ -144,7 +144,9 @@ def hot_floor(as_of, keep, calendar_path, history_path=None):
     calendars = {}
     if history_path and Path(history_path).is_file():
         calendars = json.loads(Path(history_path).read_text())
-    calendars[str(year)] = calendar
+    covered_years = calendar.get("covered_years") or [year]
+    for covered_year in covered_years:
+        calendars[str(int(covered_year))] = calendar
     if history_path:
         history_path = Path(history_path)
         with tempfile.NamedTemporaryFile(dir=history_path.parent, mode="w", delete=False) as output:
@@ -198,8 +200,11 @@ def archive_day(main, cold, day, after_copy=None):
     main.execute("BEGIN IMMEDIATE")
     try:
         cold.execute("BEGIN IMMEDIATE")
+        start_utc, end_utc = shanghai_day_utc_bounds(day)
         work = copy_batch(main, cold, "rank_intraday_work", "trade_date=?", (day,))
-        raw = copy_batch(main, cold, "raw_response", "snapshot_kind='research_5m' AND date(snapshot_at,'+8 hours')=?", (day,))
+        raw = copy_batch(main, cold, "raw_response",
+                         "snapshot_kind='research_5m' AND snapshot_at>=? AND snapshot_at<?",
+                         (start_utc, end_utc))
         names, _ = columns(main, "collection_run")
         cols = ",".join(map(quote, names))
         rows = main.execute(f"SELECT {cols} FROM collection_run WHERE run_id IN (SELECT DISTINCT run_id FROM rank_intraday_work WHERE trade_date=?)", (day,))
@@ -215,7 +220,8 @@ def archive_day(main, cold, day, after_copy=None):
         if after_copy:
             after_copy()
         main.execute("DELETE FROM rank_intraday_work WHERE trade_date=?", (day,))
-        main.execute("DELETE FROM raw_response WHERE snapshot_kind='research_5m' AND date(snapshot_at,'+8 hours')=?", (day,))
+        main.execute("DELETE FROM raw_response WHERE snapshot_kind='research_5m' AND snapshot_at>=? AND snapshot_at<?",
+                     (start_utc, end_utc))
         main.commit()
         cold.execute("UPDATE cold_archive_day SET status='pruned',pruned_at=? WHERE trade_date=?",
                      (datetime.now(timezone.utc).isoformat(), day))
@@ -243,10 +249,11 @@ def archive(main_path, cold_path, floor, *, apply=False, limit=1):
         cold.execute("PRAGMA synchronous=FULL")
         if cold.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
             raise ValueError("cold storage must use DELETE journaling")
+        floor_start_utc, _ = shanghai_day_utc_bounds(floor)
         days = [r[0] for r in main.execute("""SELECT trade_date FROM rank_intraday_work WHERE trade_date<?
             UNION SELECT date(snapshot_at,'+8 hours') FROM raw_response
-            WHERE snapshot_kind='research_5m' AND date(snapshot_at,'+8 hours')<?
-            ORDER BY 1 LIMIT ?""", (floor, floor, limit))]
+            WHERE snapshot_kind='research_5m' AND snapshot_at<?
+            ORDER BY 1 LIMIT ?""", (floor, floor_start_utc, limit))]
         if not apply:
             return {"status": "dry_run", "hot_floor": floor, "eligible_dates": days, "max_days": limit}
         results = []

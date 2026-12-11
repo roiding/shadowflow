@@ -57,7 +57,7 @@ func newTHSAccountManager(cfg config.Config, store *sqlite.Store) (*thsauth.Mana
 	}
 	options := thsauth.Options{
 		SessionFile: cfg.THSSessionFile, AutoLogin: cfg.THSAutoLogin, Login: login,
-		RequestTimeout: 20 * time.Second, RefreshTimeout: 90 * time.Second, Cooldown: 5 * time.Minute,
+		RequestTimeout: 20 * time.Second, RefreshTimeout: 120 * time.Second, Cooldown: 5 * time.Minute,
 	}
 	if cfg.THSSessionFile == "" {
 		if store == nil {

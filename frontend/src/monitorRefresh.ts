@@ -1,13 +1,27 @@
 import type { QueryClient } from '@tanstack/react-query'
 import type { BoardQuoteMeta } from './api/types'
 
+export const MONITOR_VISIBLE_THROTTLE_MS = 15_000
+
+export function shouldRefreshMonitorOnVisible(
+  lastRefreshAt: number,
+  now = Date.now(),
+  minIntervalMs = MONITOR_VISIBLE_THROTTLE_MS,
+): boolean {
+  return now - lastRefreshAt >= minIntervalMs
+}
+
 // One refresh cycle drives the whole monitor. Invalidate cached rankings for
 // both board types, not just the currently observed one; React Query publishes
 // new data without remounting the table or resetting its selection/filter/page.
-export function refreshMonitorQueries(client: QueryClient, manual = false) {
+export function refreshMonitorQueries(
+  client: QueryClient,
+  manual = false,
+  latestRefetchType: 'active' | 'all' = 'all',
+) {
   const options = { cancelRefetch: false }
   return Promise.all([
-    client.invalidateQueries({ queryKey: ['latest'], refetchType: 'all' }, options),
+    client.invalidateQueries({ queryKey: ['latest'], refetchType: latestRefetchType }, options),
     client.invalidateQueries({
       predicate: (query) => {
         const family = query.queryKey[0]

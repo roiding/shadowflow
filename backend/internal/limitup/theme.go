@@ -3,19 +3,10 @@ package limitup
 import (
 	"math"
 	"sort"
-	"strings"
 	"time"
+
+	"github.com/roiding/shadowflow/internal/thsfocus"
 )
-
-var unclassifiedThemeNames = []string{
-	"其他", "其它", "未分类", "未归类", "原因不明", "无明确原因",
-	"无原因", "未知", "待分类", "未明确", "综合题材", "其他题材", "其他概念",
-}
-
-var unclassifiedThemePrefixes = []string{
-	"其他概念", "其他题材", "未分类", "未归类", "原因不明",
-	"无明确原因", "待分类", "未明确",
-}
 
 // BuildThemeAnalysis turns the accumulated THS theme labels into a
 // stock-to-stock clustering view. It deliberately does not use Eastmoney
@@ -272,17 +263,34 @@ func ComputeThemeMainline(
 		memberCount := float64(len(list[index].memberCodes))
 		strength := memberCount / (memberCount + 3)
 		source := list[index].concentrationSource
-		if len(list[index].sources) != 1 || source == "" {
-			source = ""
-		}
 		sealedEligible := 0
 		eligibleKnown := false
-		if source == ThemeSourceTHS && universe.SealedTHS != nil {
-			sealedEligible = *universe.SealedTHS
-			eligibleKnown = true
-		} else if source != "" && universe.SealedBoard != nil {
-			sealedEligible = *universe.SealedBoard
-			eligibleKnown = true
+		if len(list[index].sources) > 1 {
+			source = ""
+			if _, inTHS := universe.THS.ThemeMembership[list[index].code]; inTHS &&
+				universe.THS.Size > 0 && universe.SealedTHS != nil {
+				source = ThemeSourceTHS
+				nonTHSMembers := countNonTHSClusterMembers(list[index].memberCodes, profiles)
+				sealedEligible = max(*universe.SealedTHS, len(list[index].memberCodes))
+				if withFallback := *universe.SealedTHS + nonTHSMembers; withFallback <= len(members) && withFallback > sealedEligible {
+					sealedEligible = withFallback
+				}
+				eligibleKnown = true
+			} else if universe.Board != nil && universe.Board.Size > 0 && universe.SealedBoard != nil {
+				if _, inBoard := universe.Board.ThemeMembership[list[index].code]; inBoard {
+					source = ThemeSourceEastmoneyConcept
+					sealedEligible = max(*universe.SealedBoard, len(list[index].memberCodes))
+					eligibleKnown = true
+				}
+			}
+		} else if source != "" {
+			if source == ThemeSourceTHS && universe.SealedTHS != nil {
+				sealedEligible = *universe.SealedTHS
+				eligibleKnown = true
+			} else if source != ThemeSourceTHS && universe.SealedBoard != nil {
+				sealedEligible = *universe.SealedBoard
+				eligibleKnown = true
+			}
 		}
 		expected, concentration, available := (*float64)(nil), (*float64)(nil), false
 		if eligibleKnown {
@@ -295,9 +303,6 @@ func ComputeThemeMainline(
 		} else if source != "" && sealedEligible == 0 {
 			zero := 0.0
 			expected, concentration, available = &zero, &zero, true
-		}
-		if len(list[index].sources) > 1 {
-			expected, concentration, available = nil, nil, false
 		}
 		list[index].expected = expected
 		list[index].concentration = concentration
@@ -336,6 +341,28 @@ func ComputeThemeMainline(
 		})
 	}
 	return result
+}
+
+func countNonTHSClusterMembers(memberCodes map[string]struct{}, profiles map[string]ThemeStockProfile) int {
+	nonTHS := 0
+	for code := range memberCodes {
+		profile, exists := profiles[code]
+		if !exists {
+			nonTHS++
+			continue
+		}
+		hasTHS := false
+		for _, tag := range normaliseThemeTags(profile.Tags) {
+			if tag.Source == "" || tag.Source == ThemeSourceTHS {
+				hasTHS = true
+				break
+			}
+		}
+		if !hasTHS {
+			nonTHS++
+		}
+	}
+	return nonTHS
 }
 
 // themeConcentration evaluates (n−e)/(n+e) with e = S·m/U on the labeled
@@ -827,18 +854,7 @@ func normaliseThemeTags(tags []ThemeTag) []ThemeTag {
 }
 
 func isUnclassifiedThemeName(name string) bool {
-	name = strings.TrimSpace(name)
-	for _, term := range unclassifiedThemeNames {
-		if name == term {
-			return true
-		}
-	}
-	for _, prefix := range unclassifiedThemePrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
+	return thsfocus.IsUncategorizedThemeName(name)
 }
 
 func sortThemeTags(tags []ThemeTag) {

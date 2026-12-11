@@ -20,6 +20,10 @@ func NewQuoteService(router *Router[StockQuoteProvider]) *QuoteService {
 	return &QuoteService{router: router}
 }
 
+func (s *QuoteService) primaryHealthy() bool {
+	return s != nil && s.router.primaryHealthy()
+}
+
 func (s *QuoteService) FetchStockQuotes(ctx context.Context, relations []graymarket.StockBoardRelation) ([]graymarket.StockQuote, error) {
 	var result []graymarket.StockQuote
 	err := s.router.Do(ctx, func(ctx context.Context, provider StockQuoteProvider) error {

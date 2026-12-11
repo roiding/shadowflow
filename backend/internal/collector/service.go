@@ -79,9 +79,7 @@ type store interface {
 	SaveStockKlines(context.Context, string, []graymarket.StockKlinePoint) error
 	MissingStockKlineCodes(context.Context, string) ([]string, error)
 	DailyCloseStocks(context.Context, string, []string) ([]graymarket.RankRecord, error)
-	CompactResearch(context.Context, string) ([]repository.QualitySummary, error)
 	CleanupArchivedIntraday(context.Context, string) error
-	HasDailyClose(context.Context, string) (bool, error)
 	HasEndOfDayArchive(context.Context, string) (bool, error)
 	HasStockKlineArchive(context.Context, string) (bool, error)
 	SealArchiveRevision(context.Context, string, string) (repository.ArchiveRevision, error)
@@ -662,23 +660,6 @@ func (s *Service) CleanupArchivedIntraday(ctx context.Context, beforeDate string
 
 func (s *Service) Maintain(ctx context.Context, at time.Time, successRetentionDays, failureRetentionDays int) (repository.MaintenanceResult, error) {
 	return s.store.Maintain(ctx, at, successRetentionDays, failureRetentionDays)
-}
-
-func (s *Service) HasDailyClose(ctx context.Context, tradeDate string) bool {
-	exists, err := s.store.HasDailyClose(ctx, tradeDate)
-	if err != nil {
-		s.logger.Error("check daily close status", "trade_date", tradeDate, "error", err)
-		return false
-	}
-	return exists
-}
-
-func (s *Service) CompactAndCleanup(ctx context.Context, tradeDate string) ([]repository.QualitySummary, error) {
-	summaries, err := s.store.CompactResearch(ctx, tradeDate)
-	if err != nil {
-		return summaries, fmt.Errorf("compact research data: %w", err)
-	}
-	return summaries, nil
 }
 
 func (s *Service) collect(ctx context.Context, rankType graymarket.RankType, kind graymarket.SnapshotKind, requestedDate string, snapshotAt time.Time) error {

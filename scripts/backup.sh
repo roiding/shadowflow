@@ -43,7 +43,7 @@ cleanup() {
   fi
   rm -f "$staging/snapshot.db" "$staging/snapshot.db-wal" "$staging/snapshot.db-shm" "$staging/snapshot.db-journal" \
     "$staging/archive.db.gz" "$staging/archive.sha256" "$staging/backup.meta" \
-    "$staging/completed" "$staging/sorted" "$staging/expired"
+    "$staging/candidates" "$staging/sorted"
   rmdir "$staging" 2>/dev/null || :
 }
 trap cleanup EXIT
@@ -51,7 +51,14 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+exec 9>>"${database_path}.archive.lock"
+acquire_fd_flock 9 "$database_path" 30 "another storage maintenance operation is running"
+if [ -e "${database_path}.restore-in-progress" ]; then
+  echo "restore is not complete" >&2
+  exit 1
+fi
 (cd "$staging" && sqlite3 "$database_path" ".timeout 10000" ".backup snapshot.db")
+exec 9>&-
 integrity="$(sqlite3 "$staging/snapshot.db" 'PRAGMA integrity_check;')"
 [ "$integrity" = "ok" ] || { echo "backup integrity check failed: $integrity" >&2; exit 1; }
 
@@ -91,19 +98,29 @@ sync
 
 # Only complete, checksum-valid compressed backups participate. Half files,
 # corrupt archives and manually named files are neither counted nor removed.
-: > "$staging/completed"
+exec 9>>"$backup_dir/.retention.archive.lock"
+acquire_fd_flock 9 "$backup_dir/.retention" 60 "another backup retention pass is running"
+: > "$staging/candidates"
 for archive in "$backup_dir"/shadowflow-*.db.gz; do
   [ -f "$archive" ] || continue
   prefix="$(automatic_backup_prefix "$(basename "$archive")")" || continue
   [ -f "$backup_dir/$prefix.meta" ] || continue
-  if verify_backup_checksum "$archive" 2>/dev/null && gzip -t "$archive" 2>/dev/null; then
-    printf '%s\n' "$prefix" >> "$staging/completed"
-  fi
+  [ -f "$backup_dir/$prefix.db.gz.sha256" ] || continue
+  printf '%s\n' "$prefix" >> "$staging/candidates"
 done
-LC_ALL=C sort -r "$staging/completed" > "$staging/sorted"
-awk -v keep="$retention_count" 'NR > keep' "$staging/sorted" > "$staging/expired"
+LC_ALL=C sort -r "$staging/candidates" > "$staging/sorted"
+kept=0
 while IFS= read -r prefix; do
-  # Retire the marker first so an interrupted deletion is not a complete backup.
-  rm -f "$backup_dir/$prefix.db.gz.sha256" "$backup_dir/$prefix.db.gz" "$backup_dir/$prefix.meta"
-done < "$staging/expired"
+  archive="$backup_dir/$prefix.db.gz"
+  [ -f "$archive" ] && [ -f "$backup_dir/$prefix.meta" ] && [ -f "$archive.sha256" ] || continue
+  if [ "$kept" -lt "$retention_count" ]; then
+    if [ "$backup_dir/$prefix" = "$published" ] || (verify_backup_checksum "$archive" 2>/dev/null && gzip -t "$archive" 2>/dev/null); then
+      kept=$((kept + 1))
+    fi
+  else
+    # Retire the marker first so an interrupted deletion is not a complete backup.
+    rm -f "$archive.sha256" "$archive" "$backup_dir/$prefix.meta"
+  fi
+done < "$staging/sorted"
+exec 9>&-
 echo "$published.db.gz"

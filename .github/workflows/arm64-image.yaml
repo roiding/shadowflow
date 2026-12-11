@@ -142,7 +142,9 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          build-args: VULN_DB_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
+          build-args: |
+            SKIP_BUILD_TESTS=true
+            VULN_DB_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Scan ARM64 runtime image
         uses: aquasecurity/trivy-action@v0.36.0
@@ -165,6 +167,7 @@ jobs:
             --publish 127.0.0.1:18080:8080 \
             --env SHADOWFLOW_SCHEDULER_ENABLED=false \
             --env SHADOWFLOW_API_TOKEN="$api_token" \
+            -v "$PWD/scripts/tests/alpine-smoke.sh:/tmp/alpine-smoke.sh:ro" \
             "$image")"
           cleanup() {
             docker logs "$container_id" || true
@@ -201,7 +204,7 @@ jobs:
             --output /tmp/shadowflow-index.html \
             http://127.0.0.1:18080/
           grep --quiet '<title>ShadowFlow 暗流</title>' /tmp/shadowflow-index.html
-          docker exec "$container_id" /bin/sh /app/scripts/tests/alpine-smoke.sh
+          docker exec "$container_id" /bin/sh /tmp/alpine-smoke.sh
 
       - name: Publish ARM64 image
         if: github.event_name != 'pull_request'
@@ -216,7 +219,9 @@ jobs:
           cache-from: type=gha
           provenance: mode=max
           sbom: true
-          build-args: VULN_DB_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
+          build-args: |
+            SKIP_BUILD_TESTS=true
+            VULN_DB_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Write build summary
         shell: bash

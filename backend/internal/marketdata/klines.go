@@ -26,8 +26,7 @@ func NewStockKlineService(router *Router[StockKlineProvider]) *StockKlineService
 }
 
 func (s *StockKlineService) primaryHealthy() bool {
-	healthy := s.router.healthy()
-	return len(healthy) > 0 && healthy[0].name == s.router.entries[0].name
+	return s != nil && s.router.primaryHealthy()
 }
 
 type klineResult struct {

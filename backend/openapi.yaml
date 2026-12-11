@@ -223,7 +223,7 @@ paths:
         - name: code
           in: query
           required: true
-          schema: { type: string }
+          schema: { type: string, pattern: "^BK[0-9]+$" }
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
         - name: format
@@ -842,7 +842,7 @@ components:
         code: { type: string }
         source: { type: string }
         parser_version: { type: string }
-        validation_status: { type: string, enum: [daily_ohlc_verified, daily_ohlc_corrected, daily_ohlc_unchecked, legacy_unverified] }
+        validation_status: { type: string, enum: [daily_ohlc_verified, daily_ohlc_corrected, daily_ohlc_mismatch, daily_ohlc_unchecked, legacy_unverified] }
         volume_unit: { type: string, const: lot_100_shares }
         volume_basis: { type: string, enum: [supplier_reported, rounded_cumulative_minute_shares] }
         source_volume_shares:
@@ -1428,12 +1428,12 @@ components:
         name: { type: string }
         market_type: { type: string }
         score: { type: number, description: 0到100的规则分。每条方向 E=M×(0.60+0.40H)，将 E 分摊到其封板成员 q=1-(1-E)^(1/n)；同一成员跨标签只保留最大 q，再按100×(1-∏(1-q))合成。炸板候选乘0.8。分数不使用候选实时行情、暗盘或自身涨停次数。 }
-        mainline_score: { type: number, description: 兼容展示字段，候选命中的最大单方向 E；最终总分按成员去重组合。 }
-        mainline_fit: { type: number, description: 最大单方向 E；主线组内为该方向的 E，不按标签出现频次加分。 }
+        mainline_score: { type: number, description: 候选命中的最大单方向证据 E=M×(0.60+0.40H)；主线组内为该方向的 E，最终全局总分按成员去重组合。 }
+        mainline_fit: { type: number, description: 候选命中的最大单方向证据 E=M×(0.60+0.40H)；主线组内为该方向的 E，不按标签出现频次加分。 }
         mainline_rank: { type: integer, description: 该候选在当前主线组内的排名；全局候选为0。 }
         mainline_codes:
           type: array
-          description: 该候选命中的全部实时主线代码，按贴合度降序。
+          description: 该候选命中的全部实时主线代码，按单方向证据 E 降序。
           items: { type: string }
         cross_mainline_count: { type: integer, description: 命中的实时主线数量；大于1表示该候选跨主线。 }
         theme_evidence:
@@ -1456,7 +1456,7 @@ components:
         strongest_overlap_days: { type: integer }
         strongest_heat: { type: number }
         strongest_phi: { type: number }
-        theme_score: { type: number, description: 兼容字段，与 mainline_score 相同。 }
+        theme_score: { type: number, description: 候选命中的最大单方向原始主线强度 M（未乘 0.60+0.40H 历史加成）。 }
         themes:
           type: array
           description: 兼容字段；当前为空，题材标签见 theme_tags。
@@ -1483,8 +1483,8 @@ components:
         main_flow_history_days: { type: integer, const: 0 }
         dark_money_history_days: { type: integer, const: 0 }
         turnover_amount: { type: [number, "null"], description: 盘中成交额，单位元；低于2000万会触发低流动性风险提示。 }
-        distance_to_limit: { type: [number, "null"], description: 距涨停空间，单位为百分点；创业板/科创板按20%、主板普通与主板ST按10%。 }
-        limit_ratio: { type: number, description: 该股票适用的涨停幅度，单位为百分点：主板普通与主板ST 10、创业板/科创板20、北交所30。 }
+        distance_to_limit: { type: [number, "null"], description: 距涨停空间，单位为百分点；主板普通按10%、主板ST按5%、创业板/科创板按20%、北交所按30%。 }
+        limit_ratio: { type: number, description: 该股票适用的涨停幅度，单位为百分点：主板普通10、主板ST 5、创业板/科创板20、北交所30。 }
         touched_limit: { type: boolean, description: 盘中最高价是否触及按前收计算的涨停价。 }
         risk_flags:
           type: array
@@ -1706,6 +1706,7 @@ components:
         market_status: { type: string, enum: [pre_open, open, lunch_break, closed] }
         trading_day: { type: boolean }
         latest_trading_day: { type: string, format: date }
+        daily_close_as_of: { type: string, format: date, description: 最新已归档日终截面的交易日；尚无归档时省略。 }
         event_research_as_of: { type: string, format: date, description: 盘中股票事件研究的安全截止日，交易日15:30前取前一交易日。 }
         uptime_seconds: { type: integer, format: int64 }
         trading_calendar:

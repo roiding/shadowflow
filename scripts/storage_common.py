@@ -1,12 +1,28 @@
 """Shared, disk-backed SQLite snapshot and hot/cold maintenance primitives."""
 
 from contextlib import closing, contextmanager
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 import fcntl
 import hashlib
 import os
 from pathlib import Path
 import sqlite3
 import time
+
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def shanghai_day_utc_bounds(day):
+    """Return 19-char UTC ISO bounds [start, end) for a Shanghai YYYY-MM-DD day.
+
+    Omitting the trailing 'Z' makes lexicographic comparison exact for both
+    whole-second ('...Z') and fractional-nanosecond ('....123Z') UTC RFC3339
+    strings while allowing SQLite to use the raw_response primary-key B-Tree.
+    """
+    parsed = date.fromisoformat(day)
+    start = datetime.combine(parsed, dt_time.min, tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+    end = start + timedelta(days=1)
+    return start.strftime("%Y-%m-%dT%H:%M:%S"), end.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def read_only(path):

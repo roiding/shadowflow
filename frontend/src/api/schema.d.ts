@@ -1463,7 +1463,7 @@ export interface components {
             source: string;
             parser_version: string;
             /** @enum {string} */
-            validation_status: "daily_ohlc_verified" | "daily_ohlc_corrected" | "daily_ohlc_unchecked" | "legacy_unverified";
+            validation_status: "daily_ohlc_verified" | "daily_ohlc_corrected" | "daily_ohlc_mismatch" | "daily_ohlc_unchecked" | "legacy_unverified";
             /** @constant */
             volume_unit: "lot_100_shares";
             /** @enum {string} */
@@ -2086,13 +2086,13 @@ export interface components {
             market_type: string;
             /** @description 0到100的规则分。每条方向 E=M×(0.60+0.40H)，将 E 分摊到其封板成员 q=1-(1-E)^(1/n)；同一成员跨标签只保留最大 q，再按100×(1-∏(1-q))合成。炸板候选乘0.8。分数不使用候选实时行情、暗盘或自身涨停次数。 */
             score: number;
-            /** @description 兼容展示字段，候选命中的最大单方向 E；最终总分按成员去重组合。 */
+            /** @description 候选命中的最大单方向证据 E=M×(0.60+0.40H)；主线组内为该方向的 E，最终全局总分按成员去重组合。 */
             mainline_score: number;
-            /** @description 最大单方向 E；主线组内为该方向的 E，不按标签出现频次加分。 */
+            /** @description 候选命中的最大单方向证据 E=M×(0.60+0.40H)；主线组内为该方向的 E，不按标签出现频次加分。 */
             mainline_fit: number;
             /** @description 该候选在当前主线组内的排名；全局候选为0。 */
             mainline_rank: number;
-            /** @description 该候选命中的全部实时主线代码，按贴合度降序。 */
+            /** @description 该候选命中的全部实时主线代码，按单方向证据 E 降序。 */
             mainline_codes: string[];
             /** @description 命中的实时主线数量；大于1表示该候选跨主线。 */
             cross_mainline_count: number;
@@ -2129,7 +2129,7 @@ export interface components {
             strongest_overlap_days: number;
             strongest_heat: number;
             strongest_phi: number;
-            /** @description 兼容字段，与 mainline_score 相同。 */
+            /** @description 候选命中的最大单方向原始主线强度 M（未乘 0.60+0.40H 历史加成）。 */
             theme_score: number;
             /** @description 兼容字段；当前为空，题材标签见 theme_tags。 */
             themes: components["schemas"]["LimitUpThemeRef"][];
@@ -2166,9 +2166,9 @@ export interface components {
             dark_money_history_days: 0;
             /** @description 盘中成交额，单位元；低于2000万会触发低流动性风险提示。 */
             turnover_amount?: number | null;
-            /** @description 距涨停空间，单位为百分点；创业板/科创板按20%、主板普通与主板ST按10%。 */
+            /** @description 距涨停空间，单位为百分点；主板普通按10%、主板ST按5%、创业板/科创板按20%、北交所按30%。 */
             distance_to_limit?: number | null;
-            /** @description 该股票适用的涨停幅度，单位为百分点：主板普通与主板ST 10、创业板/科创板20、北交所30。 */
+            /** @description 该股票适用的涨停幅度，单位为百分点：主板普通10、主板ST 5、创业板/科创板20、北交所30。 */
             limit_ratio: number;
             /** @description 盘中最高价是否触及按前收计算的涨停价。 */
             touched_limit: boolean;
@@ -2465,6 +2465,11 @@ export interface components {
             trading_day?: boolean;
             /** Format: date */
             latest_trading_day?: string;
+            /**
+             * Format: date
+             * @description 最新已归档日终截面的交易日；尚无归档时省略。
+             */
+            daily_close_as_of?: string;
             /**
              * Format: date
              * @description 盘中股票事件研究的安全截止日，交易日15:30前取前一交易日。

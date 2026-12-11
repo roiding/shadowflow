@@ -71,6 +71,9 @@ func TestAddBoardThemeFallbacksMapsEastmoneyConceptToTHSCluster(t *testing.T) {
 	if fallback.MarketType != "STAR" {
 		t.Fatalf("unexpected market type: %+v", fallback)
 	}
+	if got := marketTypeForCode("920001"); got != "NEW" {
+		t.Fatalf("92xxxx BSE code marketType=%q, want NEW", got)
+	}
 	var mapped *ThemeTag
 	for index := range fallback.Tags {
 		if fallback.Tags[index].Code == cpo.Code {

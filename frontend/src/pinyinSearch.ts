@@ -2,14 +2,22 @@ import { pinyin } from 'pinyin-pro'
 
 export type PinyinIndex = { full: string; initials: string }
 
+const MAX_PINYIN_CACHE_SIZE = 10_000
 const pinyinCache = new Map<string, PinyinIndex>()
 
 export function pinyinIndexOf(text: string): PinyinIndex {
   const cached = pinyinCache.get(text)
   if (cached) return cached
-  const full = pinyin(text, { toneType: 'none', type: 'array', nonZh: 'consecutive' }).join('')
-  const initials = pinyin(text, { pattern: 'first', toneType: 'none', type: 'array', nonZh: 'consecutive' }).join('')
-  const entry = { full: full.toLowerCase(), initials: initials.toLowerCase() }
+  const tokens = pinyin(text, { toneType: 'none', type: 'array', nonZh: 'spaced' })
+  const full = tokens.join('').toLowerCase()
+  const initials = tokens.map((token) => token[0] ?? '').join('').toLowerCase()
+  const entry = { full, initials }
+  if (pinyinCache.size >= MAX_PINYIN_CACHE_SIZE) {
+    const oldestKey = pinyinCache.keys().next().value
+    if (oldestKey !== undefined) {
+      pinyinCache.delete(oldestKey)
+    }
+  }
   pinyinCache.set(text, entry)
   return entry
 }

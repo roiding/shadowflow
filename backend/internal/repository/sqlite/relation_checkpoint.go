@@ -112,9 +112,14 @@ WHERE run_id=? AND status='running' AND (lease_until IS NULL OR julianday(lease_
 (trade_date,catalog_sha256,owner_run_id,created_at,updated_at) VALUES (?,?,?,?,?)`, tradeDate, catalogHash, runID, stamp, stamp); err != nil {
 			return nil, err
 		}
+		boardStmt, err := tx.PrepareContext(ctx, `INSERT INTO relation_board_checkpoint
+(trade_date,board_type,board_code,board_name,source_order) VALUES (?,?,?,?,?)`)
+		if err != nil {
+			return nil, err
+		}
+		defer boardStmt.Close()
 		for _, board := range ordered {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO relation_board_checkpoint
-(trade_date,board_type,board_code,board_name,source_order) VALUES (?,?,?,?,?)`, tradeDate, string(board.Type), board.Code, board.Name, board.SourceRank); err != nil {
+			if _, err := boardStmt.ExecContext(ctx, tradeDate, string(board.Type), board.Code, board.Name, board.SourceRank); err != nil {
 				return nil, err
 			}
 		}

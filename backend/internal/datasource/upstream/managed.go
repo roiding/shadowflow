@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,7 +108,6 @@ func (transport *ManagedTransport) RoundTrip(request *http.Request) (*http.Respo
 		if cleanupErr != nil {
 			return nil, errors.Join(lastErr, cleanupErr)
 		}
-		transport.CloseIdleConnections()
 		if attempt+1 < transport.manager.MaxAttempts() {
 			if retryDelay < time.Duration(attempt+1)*250*time.Millisecond {
 				retryDelay = time.Duration(attempt+1) * 250 * time.Millisecond
@@ -220,4 +220,63 @@ func (transport *ManagedTransport) CloseIdleConnections() {
 	if closer, ok := transport.routed.(interface{ CloseIdleConnections() }); ok {
 		closer.CloseIdleConnections()
 	}
+}
+
+// newRoutedTransport extracts the selected proxy from the request context.
+func newRoutedTransport(base http.RoundTripper) http.RoundTripper {
+	if _, ok := base.(*http.Transport); !ok {
+		// Custom round trippers are used by tests and callers with their own
+		// dial/TLS stack; keep them intact and apply routing at the outer layer.
+		return &contextProxyTransport{base: base}
+	}
+	routed := base.(*http.Transport).Clone()
+	routed.Proxy = func(request *http.Request) (*url.URL, error) {
+		route, _ := request.Context().Value(proxyRouteKey{}).(proxyRoute)
+		if route.proxy == nil {
+			return nil, nil
+		}
+		return route.proxy.URL(), nil
+	}
+	return routed
+}
+
+func cloneRequest(ctx context.Context, request *http.Request, route proxyRoute) *http.Request {
+	clone := request.Clone(context.WithValue(ctx, proxyRouteKey{}, route))
+	clone.RequestURI = ""
+	return clone
+}
+
+func retryableStatus(status int) bool {
+	return status == http.StatusProxyAuthRequired ||
+		status == http.StatusUnauthorized ||
+		status == http.StatusForbidden ||
+		status == http.StatusRequestTimeout ||
+		status == http.StatusTooEarly ||
+		status == http.StatusTooManyRequests ||
+		status >= http.StatusInternalServerError
+}
+
+type proxyRouteKey struct{}
+
+type proxyRoute struct {
+	proxy *proxypool.Proxy
+}
+
+type contextProxyTransport struct{ base http.RoundTripper }
+
+func (t *contextProxyTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	route, _ := request.Context().Value(proxyRouteKey{}).(proxyRoute)
+	if route.proxy == nil {
+		return t.base.RoundTrip(request)
+	}
+	proxied := request.Clone(request.Context())
+	proxied.RequestURI = ""
+	proxied.Header = request.Header.Clone()
+	proxied.URL.Scheme = "http"
+	proxied.URL.Host = net.JoinHostPort(route.proxy.Host, strconv.Itoa(route.proxy.Port))
+	proxied.Host = proxied.URL.Host
+	// Preserve the real target for the fake transport; production *http.Transport
+	// gets proxy routing through its Proxy hook instead of URL rewriting.
+	proxied.Header.Set("X-Shadowflow-Target", request.URL.String())
+	return t.base.RoundTrip(proxied)
 }

@@ -119,15 +119,38 @@ def valid_backup(path):
         return False
 
 
-def retain(backups, count):
+def has_complete_markers(path):
+    if not Path(str(path) + ".sha256").is_file():
+        return False
+    if path.name.endswith(".db.gz") and not path.with_name(path.name.removesuffix(".db.gz") + ".meta").is_file():
+        return False
+    return True
+
+
+def retain(backups, count, *, verified=None):
     with storage_lock(backups / ".retention", timeout=120):
         pattern = re.compile(r"shadowflow-\d{8}-\d{6}(?:\.db\.gz|\.bundle\.tar)$")
-        completed = [p for p in backups.iterdir() if p.is_file() and pattern.fullmatch(p.name) and valid_backup(p)]
-        for expired in sorted(completed, key=lambda p: p.name, reverse=True)[count:]:
-            Path(str(expired) + ".sha256").unlink()
-            expired.unlink()
-            if expired.name.endswith(".db.gz"):
-                expired.with_name(expired.name.removesuffix(".db.gz") + ".meta").unlink()
+        candidates = sorted(
+            (p for p in backups.iterdir() if p.is_file() and pattern.fullmatch(p.name) and has_complete_markers(p)),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        kept = 0
+        for candidate in candidates:
+            if kept < count:
+                is_just_verified = (
+                    verified is not None
+                    and candidate.exists()
+                    and Path(verified).exists()
+                    and os.path.samefile(candidate, verified)
+                )
+                if is_just_verified or valid_backup(candidate):
+                    kept += 1
+            else:
+                Path(str(candidate) + ".sha256").unlink(missing_ok=True)
+                candidate.unlink(missing_ok=True)
+                if candidate.name.endswith(".db.gz"):
+                    candidate.with_name(candidate.name.removesuffix(".db.gz") + ".meta").unlink(missing_ok=True)
         sync_directory(backups)
 
 
@@ -135,6 +158,10 @@ def backup(main, cold, backups, retention):
     main, cold = distinct_paths(main, cold)
     if retention < 1:
         raise ValueError("backup retention must be a positive count")
+    if not main.is_file():
+        raise ValueError(f"main database not found: {main}")
+    if not cold.is_file():
+        raise ValueError(f"cold database not found (initialize or run archive upgrade first): {cold}")
     backups = Path(backups).resolve()
     backups.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".shadowflow-pair-backup-", dir=backups) as temporary:
@@ -187,7 +214,7 @@ def backup(main, cold, backups, retention):
             if not Path(str(path) + ".sha256").exists():
                 path.unlink(missing_ok=True)
             raise
-    retain(backups, retention)
+    retain(backups, retention, verified=path)
     return path
 
 

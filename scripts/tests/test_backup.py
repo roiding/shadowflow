@@ -1,4 +1,5 @@
 from contextlib import closing
+import fcntl
 import gzip
 import hashlib
 import os
@@ -212,6 +213,31 @@ class BackupTests(unittest.TestCase):
                 self.run_script("backup.sh", success=False)
         archive = self.seed("20000101-000000")
         self.run_script("restore.sh", archive, "--force", success=False)
+        self.assert_no_staging()
+
+    def test_single_db_restore_and_backup_respect_locks_and_restore_marker(self):
+        archive = self.backup()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE rank_snapshot SET dark_money=999")
+        with Path(str(self.database) + ".service.lock").open("a+b") as lease:
+            fcntl.flock(lease, fcntl.LOCK_SH)
+            result = self.run_script("restore.sh", archive, success=False)
+            self.assertIn("stop the service", result.stderr)
+            self.run_script("restore.sh", archive, "--dry-run")
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("SELECT dark_money FROM rank_snapshot").fetchone()[0], 999)
+        with Path(str(self.database) + ".archive.lock").open("a+b") as maint:
+            fcntl.flock(maint, fcntl.LOCK_EX)
+            result = self.run_script("restore.sh", archive, success=False)
+            self.assertIn("another storage maintenance", result.stderr)
+        marker = Path(str(self.database) + ".restore-in-progress")
+        marker.write_text("{}\n")
+        result = self.run_script("backup.sh", success=False)
+        self.assertIn("restore is not complete", result.stderr)
+        self.run_script("restore.sh", archive)
+        self.assertFalse(marker.exists())
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("SELECT dark_money FROM rank_snapshot").fetchone()[0], 100)
         self.assert_no_staging()
 
 

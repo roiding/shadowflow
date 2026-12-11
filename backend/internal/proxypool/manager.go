@@ -9,13 +9,125 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
-var ErrPrewarmIncomplete = errors.New("proxy prewarm did not reach its target")
+var (
+	ErrNoProxy           = errors.New("proxy pool has no usable proxy")
+	ErrPrewarmIncomplete = errors.New("proxy prewarm did not reach its target")
+)
+
+type Strategy string
+
+type Proxy struct {
+	Protocol  string
+	Host      string
+	Port      int
+	Username  string
+	Password  string
+	ExpiresAt time.Time
+}
+
+func (p Proxy) URL() *url.URL {
+	value := &url.URL{Scheme: p.Protocol, Host: p.Host}
+	if p.Port > 0 {
+		value.Host = netJoinHostPort(p.Host, p.Port)
+	}
+	if p.Username != "" {
+		value.User = url.UserPassword(p.Username, p.Password)
+	}
+	return value
+}
+
+// Key identifies a route without including credentials, so it is safe to log
+// and safe to use as a retry-exclusion key.
+func (p Proxy) Key() string {
+	return p.Protocol + "://" + netJoinHostPort(p.Host, p.Port)
+}
+
+type Status struct {
+	Enabled          bool           `json:"enabled"`
+	ProxyCount       int            `json:"proxy_count"`
+	AvailableCount   int            `json:"available_count"`
+	CoolingCount     int            `json:"cooling_count"`
+	ExpiredCount     int            `json:"expired_count"`
+	ByProtocol       map[string]int `json:"by_protocol"`
+	Refreshing       bool           `json:"refreshing"`
+	LastRefreshAt    *time.Time     `json:"last_refresh_at,omitempty"`
+	LastRefreshError string         `json:"last_refresh_error,omitempty"`
+	RefreshSuccesses uint64         `json:"refresh_successes"`
+	RefreshErrors    uint64         `json:"refresh_errors"`
+	Requests         uint64         `json:"requests"`
+	ProxyFailures    uint64         `json:"proxy_failures"`
+	DirectFallbacks  uint64         `json:"direct_fallbacks"`
+	DirectFallback   bool           `json:"direct_fallback"`
+	Strategy         Strategy       `json:"strategy"`
+	MaxAttempts      int            `json:"max_attempts"`
+	CoolingUntil     *time.Time     `json:"cooling_until,omitempty"`
+	Workers          int            `json:"workers,omitempty"`
+	BusyWorkers      int            `json:"busy_workers,omitempty"`
+	LeaseAcquires    uint64         `json:"lease_acquires,omitempty"`
+	LeaseRenewals    uint64         `json:"lease_renewals,omitempty"`
+	SessionChanges   uint64         `json:"session_changes,omitempty"`
+	CleanupErrors    uint64         `json:"cleanup_errors,omitempty"`
+	Prewarms         []WarmupStatus `json:"prewarms,omitempty"`
+}
+
+// DisabledStatus is used by API surfaces when the optional pool is not
+// configured. Keeping the shape stable makes dashboards and alerts simpler.
+func DisabledStatus() Status {
+	return Status{Enabled: false, ByProtocol: map[string]int{}}
+}
+
+func netJoinHostPort(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func validateProxy(protocol, host string, port int, username, password string) (Proxy, error) {
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if protocol == "socks" {
+		protocol = "socks5"
+	}
+	switch protocol {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return Proxy{}, fmt.Errorf("unsupported protocol %q", protocol)
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return Proxy{}, errors.New("proxy host is required")
+	}
+	if net.ParseIP(host) == nil {
+		if len(host) > 253 || strings.ContainsAny(host, " /\\:@?#") {
+			return Proxy{}, fmt.Errorf("invalid proxy host %q", host)
+		}
+		for _, label := range strings.Split(host, ".") {
+			if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+				return Proxy{}, fmt.Errorf("invalid proxy host %q", host)
+			}
+			for _, char := range label {
+				if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') &&
+					(char < '0' || char > '9') && char != '-' {
+					return Proxy{}, fmt.Errorf("invalid proxy host %q", host)
+				}
+			}
+		}
+	}
+	if port < 1 || port > 65535 {
+		return Proxy{}, fmt.Errorf("proxy port %d is out of range", port)
+	}
+	if strings.ContainsAny(username, "\r\n") || strings.ContainsAny(password, "\r\n") {
+		return Proxy{}, errors.New("proxy credentials must not contain line breaks")
+	}
+	return Proxy{Protocol: protocol, Host: host, Port: port, Username: username, Password: password}, nil
+}
 
 type ManagerOptions struct {
 	URL            string
@@ -240,6 +352,7 @@ func (manager *Manager) prepare(ctx context.Context, scope validationScope, fres
 		manager.mu.Unlock()
 		return errors.New("proxy manager is closed")
 	}
+	manager.pruneExpiredLeasesLocked(manager.now())
 	previous := manager.warmups[scope]
 	if previous != nil && previous.running {
 		previous.waiters++
@@ -537,16 +650,26 @@ func (manager *Manager) Stop() {
 	})
 }
 
+func (manager *Manager) pruneExpiredLeasesLocked(now time.Time) {
+	for leaseID, summary := range manager.leases {
+		if !summary.deadline.IsZero() && !now.Before(summary.deadline) {
+			delete(manager.leases, leaseID)
+		}
+	}
+}
+
 func (manager *Manager) Status() Status {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	now := manager.now()
+	manager.pruneExpiredLeasesLocked(now)
 	status := manager.status
 	status.BusyWorkers = manager.options.Workers - len(manager.workers)
 	status.ByProtocol = make(map[string]int)
 	status.ProxyCount = len(manager.leases)
 	for _, lease := range manager.leases {
 		status.ByProtocol[lease.protocol]++
-		if manager.now().Before(lease.deadline) {
+		if now.Before(lease.deadline) {
 			status.AvailableCount++
 		} else {
 			status.ExpiredCount++

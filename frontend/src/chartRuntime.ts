@@ -5,6 +5,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import type { RankRecord } from './api/types'
 import { isCumulativeMetric, type ChartMetric, type TimelinePoint } from './continuousSeries'
 import { metricAvailable, metricUnit } from './chartMetrics'
+import { formatMoney, formatNumber } from './utils/format'
 
 echarts.use([LineChart, GridComponent, TooltipComponent, CanvasRenderer])
 
@@ -16,24 +17,12 @@ const METRIC_LABELS: Record<Metric, string> = {
   dark_activity: '暗盘活跃度', dark_inflow_ratio: '暗盘流入家数比例', change_pct: '涨跌幅', rank: '榜单排名', up_count: '上涨家数',
 }
 
-function formatNumber(value: number, digits = 0) {
-  if (!Number.isFinite(value)) return '--'
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: digits, minimumFractionDigits: digits }).format(value)
-}
-
 // The tooltip formatter is the only raw-HTML sink in the app. Everything
 // interpolated today is app-generated (labels, metric names, numbers), but
 // escape defensively so a future addition of upstream strings (board or
 // stock names) cannot become a stored XSS.
 function escapeHTML(value: string) {
   return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] ?? char))
-}
-
-function formatMoney(value: number) {
-  const abs = Math.abs(value)
-  const unit = abs >= 100000000 ? '亿' : abs >= 10000 ? '万' : ''
-  const divisor = unit === '亿' ? 100000000 : unit === '万' ? 10000 : 1
-  return `${value < 0 ? '-' : ''}${formatNumber(abs / divisor, unit ? 2 : 0)}${unit}`
 }
 
 function metricDisplay(record: RankRecord, metric: Metric) {

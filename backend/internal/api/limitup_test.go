@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/roiding/shadowflow/internal/graymarket"
 	"github.com/roiding/shadowflow/internal/limitup"
 	"github.com/roiding/shadowflow/internal/repository"
+	"github.com/roiding/shadowflow/internal/repository/sqlite"
 	"github.com/roiding/shadowflow/internal/thsfocus"
 )
 
@@ -438,4 +440,195 @@ func readLimitUpQuality(testingT *testing.T, server *Server, tradeDate string) l
 		testingT.Fatal(err)
 	}
 	return result.Data
+}
+
+type instrumentedTodayStore struct {
+	*sqlite.Store
+	mu                     sync.Mutex
+	accumulatedErr         error
+	windowReads            int
+	accumulatedReads       int
+	fallbackWindowReads    int
+	boardRelationBatchRuns int
+}
+
+func (s *instrumentedTodayStore) ReadLimitUpWindow(ctx context.Context, fromDate, asOf, scope string) (limitup.Dataset, error) {
+	s.mu.Lock()
+	s.windowReads++
+	s.mu.Unlock()
+	return s.Store.ReadLimitUpWindow(ctx, fromDate, asOf, scope)
+}
+
+func (s *instrumentedTodayStore) ReadAccumulatedThemeProfiles(
+	ctx context.Context, asOf, scope string, codes []string,
+) ([]limitup.ThemeStockProfile, limitup.ThemeCoverage, error) {
+	s.mu.Lock()
+	s.accumulatedReads++
+	err := s.accumulatedErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, limitup.ThemeCoverage{}, err
+	}
+	return s.Store.ReadAccumulatedThemeProfiles(ctx, asOf, scope, codes)
+}
+
+func (s *instrumentedTodayStore) ReadThemeProfiles(
+	ctx context.Context, fromDate, asOf, scope string, codes []string,
+) ([]limitup.ThemeStockProfile, error) {
+	s.mu.Lock()
+	s.fallbackWindowReads++
+	s.mu.Unlock()
+	return s.Store.ReadThemeProfiles(ctx, fromDate, asOf, scope, codes)
+}
+
+func (s *instrumentedTodayStore) StockBoardRelationsBatch(
+	ctx context.Context, codes []string, asOf string,
+) ([]graymarket.StockBoardRelation, error) {
+	s.mu.Lock()
+	s.boardRelationBatchRuns++
+	s.mu.Unlock()
+	return s.Store.StockBoardRelationsBatch(ctx, codes, asOf)
+}
+
+func TestLimitUpTodayNetworkFailsFastOnAccumulatedThemeErrorAndCachesStaticHistory(t *testing.T) {
+	baseServer, store := testServer(t, "")
+	defer store.Close()
+	ctx := context.Background()
+	snapshot := limitup.Snapshot{
+		TradeDate: "2026-11-06", Source: limitup.SourceTHS, Scope: limitup.ScopeDefault,
+		FetchedAt: time.Date(2026, 11, 6, 16, 0, 0, 0, limitup.Shanghai()), SealedCount: 2, TouchedCount: 2,
+		Events: []limitup.Event{
+			{TradeDate: "2026-11-06", Code: "000001", Name: "甲", MarketID: 33, MarketType: "HS", Pool: limitup.PoolSealed},
+			{TradeDate: "2026-11-06", Code: "000002", Name: "乙", MarketID: 33, MarketType: "HS", Pool: limitup.PoolSealed},
+		},
+		RawPages: []json.RawMessage{json.RawMessage(`{}`), json.RawMessage(`{}`), json.RawMessage(`{}`)},
+	}
+	if err := store.SaveLimitUpSnapshot(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &instrumentedTodayStore{Store: store, accumulatedErr: errors.New("sqlite IO error")}
+	snapshotAt := time.Date(2026, 11, 9, 10, 42, 0, 0, limitup.Shanghai())
+	intraday := staticIntradaySource{snapshot: limitup.IntradaySnapshot{
+		TradeDate: "2026-11-09", Source: limitup.SourceTHS, Scope: limitup.ScopeDefault, FetchedAt: snapshotAt,
+		TradeStatus: "open", TradeStatusName: "交易中", SealedCount: 2,
+		Events: []limitup.Event{
+			{TradeDate: "2026-11-09", Code: "000001", Name: "甲", MarketID: 33, MarketType: "HS", Pool: limitup.PoolSealed},
+			{TradeDate: "2026-11-09", Code: "000002", Name: "乙", MarketID: 33, MarketType: "HS", Pool: limitup.PoolSealed},
+		},
+	}}
+	server, err := New(wrapped, baseServer.calendar, baseServer.logger, Options{
+		ScanRatePerMinute:     10000,
+		LimitUpIntradaySource: intraday,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failedResp := httptest.NewRecorder()
+	server.Handler().ServeHTTP(failedResp, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/today-network", nil))
+	if failedResp.Code != http.StatusServiceUnavailable || !strings.Contains(failedResp.Body.String(), "limit_up_theme_unavailable") {
+		t.Fatalf("expected 503 limit_up_theme_unavailable, got %d %s", failedResp.Code, failedResp.Body.String())
+	}
+	if wrapped.fallbackWindowReads != 0 {
+		t.Fatalf("accumulated error must fail fast without falling back to ReadThemeProfiles: %d", wrapped.fallbackWindowReads)
+	}
+
+	// Clear error (empty accumulated theme DB -> 0 rows) and verify:
+	// 1) ReadThemeProfiles is NOT called redundantly;
+	// 2) StockBoardRelationsBatch runs once per request (not twice);
+	// 3) Static history cache reuses ReadLimitUpWindow & ReadAccumulatedThemeProfiles across top/candidates changes.
+	wrapped.mu.Lock()
+	wrapped.accumulatedErr = nil
+	wrapped.windowReads = 0
+	wrapped.accumulatedReads = 0
+	wrapped.boardRelationBatchRuns = 0
+	wrapped.mu.Unlock()
+
+	firstOK := httptest.NewRecorder()
+	server.Handler().ServeHTTP(firstOK, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/today-network?top=3&candidates=10", nil))
+	if firstOK.Code != http.StatusOK {
+		t.Fatalf("first today-network failed: %d %s", firstOK.Code, firstOK.Body.String())
+	}
+	if wrapped.fallbackWindowReads != 0 {
+		t.Fatalf("empty accumulated theme read must not redundantly query ReadThemeProfiles: %d", wrapped.fallbackWindowReads)
+	}
+	if wrapped.boardRelationBatchRuns != 1 {
+		t.Fatalf("expected single StockBoardRelationsBatch call per request, got %d", wrapped.boardRelationBatchRuns)
+	}
+
+	secondOK := httptest.NewRecorder()
+	server.Handler().ServeHTTP(secondOK, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/today-network?top=5&candidates=20&min_overlap=3", nil))
+	if secondOK.Code != http.StatusOK {
+		t.Fatalf("second today-network failed: %d %s", secondOK.Code, secondOK.Body.String())
+	}
+	if wrapped.windowReads != 1 || wrapped.accumulatedReads != 1 {
+		t.Fatalf("static history cache did not reuse parsed dataset/themes: windowReads=%d accumulatedReads=%d",
+			wrapped.windowReads, wrapped.accumulatedReads)
+	}
+}
+
+type blockingIntradaySource struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingIntradaySource) FetchSealedToday(ctx context.Context, _ string) (limitup.IntradaySnapshot, error) {
+	b.once.Do(func() { close(b.entered) })
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return limitup.IntradaySnapshot{}, ctx.Err()
+	}
+	return limitup.IntradaySnapshot{
+		TradeDate: "2026-11-09", Source: limitup.SourceTHS, Scope: limitup.ScopeDefault,
+		FetchedAt: time.Date(2026, 11, 9, 10, 42, 0, 0, limitup.Shanghai()),
+		TradeStatus: "open", TradeStatusName: "交易中",
+	}, nil
+}
+
+func TestLimitUpSplitGatesDoNotBlockDarkMoneyOrOverviewDuringTodayNetwork(t *testing.T) {
+	baseServer, store := testServer(t, "")
+	defer store.Close()
+	blocker := &blockingIntradaySource{entered: make(chan struct{}), release: make(chan struct{})}
+	dark := &recordingLimitUpDarkMoneySource{}
+	server, err := New(store, baseServer.calendar, baseServer.logger, Options{
+		NormalRatePerMinute:    10000,
+		ScanRatePerMinute:      10000,
+		LimitUpIntradaySource:  blocker,
+		LimitUpDarkMoneySource: dark,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	todayDone := make(chan struct{})
+	go func() {
+		defer close(todayDone)
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/today-network", nil))
+	}()
+	<-blocker.entered
+
+	busyRec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(busyRec, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/today-network", nil))
+	if busyRec.Code != http.StatusServiceUnavailable || !strings.Contains(busyRec.Body.String(), "limit_up_busy") {
+		t.Fatalf("second today-network should hit 1-slot gate: %d %s", busyRec.Code, busyRec.Body.String())
+	}
+
+	overviewRec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(overviewRec, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/overview?as_of=2026-11-06", nil))
+	if overviewRec.Code != http.StatusOK {
+		t.Fatalf("overview should not be blocked by today-network gate: %d %s", overviewRec.Code, overviewRec.Body.String())
+	}
+
+	darkRec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(darkRec, httptest.NewRequest(
+		http.MethodGet, "/api/v1/limit-up/stocks/000001/dark-money?trade_date=2026-11-06&at=10:40", nil,
+	))
+	if darkRec.Code != http.StatusOK {
+		t.Fatalf("single-stock dark-money should not be blocked by today-network gate: %d %s", darkRec.Code, darkRec.Body.String())
+	}
+
+	close(blocker.release)
+	<-todayDone
 }

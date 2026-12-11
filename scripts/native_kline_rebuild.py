@@ -18,6 +18,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import select
 import sqlite3
 import tempfile
 import threading
@@ -246,21 +247,81 @@ class SendLimiter:
             time.sleep(delay)
 
 
+_KEEPALIVE_LOCAL = threading.local()
+_KEEPALIVE_LOCK = threading.Lock()
+_KEEPALIVE_CONNS = []
+
+
+def _socket_closed_or_dirty(sock):
+    if sock is None:
+        return True
+    try:
+        readable, _, exceptional = select.select([sock], [], [sock], 0)
+        return bool(readable or exceptional)
+    except (OSError, ValueError, TypeError):
+        return True
+
+
+def _acquire_https_connection(timeout):
+    conn = getattr(_KEEPALIVE_LOCAL, "connection", None)
+    if conn is not None and getattr(_KEEPALIVE_LOCAL, "timeout", None) == timeout:
+        if conn.sock is not None and not _socket_closed_or_dirty(conn.sock):
+            return conn
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conn = http.client.HTTPSConnection(HOST, timeout=timeout)
+    _KEEPALIVE_LOCAL.connection = conn
+    _KEEPALIVE_LOCAL.timeout = timeout
+    with _KEEPALIVE_LOCK:
+        _KEEPALIVE_CONNS.append(conn)
+    return conn
+
+
+def _discard_https_connection(conn):
+    if getattr(_KEEPALIVE_LOCAL, "connection", None) is conn:
+        _KEEPALIVE_LOCAL.connection = None
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _close_all_https_connections():
+    with _KEEPALIVE_LOCK:
+        conns = list(_KEEPALIVE_CONNS)
+        _KEEPALIVE_CONNS.clear()
+    _KEEPALIVE_LOCAL.connection = None
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def fetch_one(directory, market, code, end, limiter, timeout):
     # http.client does not follow redirects or retry a request. Do not replace
     # this with a retrying Session, supplier router, or transport adapter.
+    # A thread-local keep-alive connection is reused only when its transport is
+    # healthy prior to sending; a claimed stock is never retried.
     limiter.wait()
-    connection = http.client.HTTPSConnection(HOST, timeout=timeout)
+    connection = _acquire_https_connection(timeout)
     try:
         connection.request("POST", ENDPOINT, body=encode(request_body(market, code, end)).encode(),
-                           headers={"Content-Type": "application/json", "Accept": "application/json"})
+                           headers={"Content-Type": "application/json", "Accept": "application/json",
+                                    "Connection": "keep-alive"})
         response = connection.getresponse()
         http_status = response.status
         body = response.read(MAX_BYTES + 1)
         if len(body) > MAX_BYTES:
+            _discard_https_connection(connection)
             raise ValueError("THS native 5m response exceeds the body budget")
-    finally:
-        connection.close()
+        if getattr(response, "will_close", False) or connection.sock is None:
+            _discard_https_connection(connection)
+    except BaseException:
+        _discard_https_connection(connection)
+        raise
     output = response_path(directory, market, code)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as handle:
@@ -305,37 +366,40 @@ def fetch(state, directory, config, *, codes=None, workers=2, interval=0.5, time
         if changed != 1:
             raise ValueError("stock request was already claimed")
         return executor.submit(fetch_one, directory, market, code, config["end"], limiter, timeout), (market, code)
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        active = dict(claim(executor, item) for item in [next(pending, None) for _ in range(workers)] if item is not None)
-        while active:
-            ready, _ = wait(active, return_when=FIRST_COMPLETED)
-            for future in ready:
-                market, code = active.pop(future)
-                try:
-                    result = future.result()
-                    state.execute("""UPDATE stock_request SET status='fetched',fetched_at=?,response_sha256=?,summary_json=?
-                      WHERE market=? AND code=?""", (result["fetched_at"], result["sha256"], encode(result["summary"]), market, code))
-                    completed += 1
-                    if codes:
-                        emit({"probe": code, "market": market, "http_attempts": 1, **result})
-                except Exception as error:
-                    state.execute("UPDATE stock_request SET status='failed',error=? WHERE market=? AND code=?",
-                                  (str(error)[:300], market, code))
-                    failures += 1
-                    cached = response_path(directory, market, code)
-                    if cached.is_file():
-                        with gzip.open(cached, "rb") as handle:
-                            body = handle.read(MAX_BYTES + 1)
-                        state.execute("UPDATE stock_request SET response_sha256=?,fetched_at=? WHERE market=? AND code=?",
-                                      (hashlib.sha256(body).hexdigest(), stamp(), market, code))
-                    emit({"failed_stock": code, "market": market, "http_attempts": 1, "error": str(error)[:300]})
-                state.commit()
-                if (completed + failures) % 50 == 0:
-                    emit({"fetch_completed": completed, "fetch_failed": failures, "remaining": len(candidates) - completed - failures})
-                item = next(pending, None)
-                if item is not None:
-                    next_future, identity = claim(executor, item)
-                    active[next_future] = identity
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            active = dict(claim(executor, item) for item in [next(pending, None) for _ in range(workers)] if item is not None)
+            while active:
+                ready, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in ready:
+                    market, code = active.pop(future)
+                    try:
+                        result = future.result()
+                        state.execute("""UPDATE stock_request SET status='fetched',fetched_at=?,response_sha256=?,summary_json=?
+                          WHERE market=? AND code=?""", (result["fetched_at"], result["sha256"], encode(result["summary"]), market, code))
+                        completed += 1
+                        if codes:
+                            emit({"probe": code, "market": market, "http_attempts": 1, **result})
+                    except Exception as error:
+                        state.execute("UPDATE stock_request SET status='failed',error=? WHERE market=? AND code=?",
+                                      (str(error)[:300], market, code))
+                        failures += 1
+                        cached = response_path(directory, market, code)
+                        if cached.is_file():
+                            with gzip.open(cached, "rb") as handle:
+                                body = handle.read(MAX_BYTES + 1)
+                            state.execute("UPDATE stock_request SET response_sha256=?,fetched_at=? WHERE market=? AND code=?",
+                                          (hashlib.sha256(body).hexdigest(), stamp(), market, code))
+                        emit({"failed_stock": code, "market": market, "http_attempts": 1, "error": str(error)[:300]})
+                    state.commit()
+                    if (completed + failures) % 50 == 0:
+                        emit({"fetch_completed": completed, "fetch_failed": failures, "remaining": len(candidates) - completed - failures})
+                    item = next(pending, None)
+                    if item is not None:
+                        next_future, identity = claim(executor, item)
+                        active[next_future] = identity
+    finally:
+        _close_all_https_connections()
     return {"fetched": completed, "failed": failures, "new_attempts": len(candidates)}
 
 
@@ -533,9 +597,49 @@ def apply_cached(state, directory, config):
                 # A partial date keeps its measured row count but cannot carry
                 # kline_archived_at. The following incomplete-date reset also
                 # clears the current binding and generated analytics.
-                archived_at = stamp() if kline_rows == expected_stocks * 48 else None
+                now = stamp()
+                expected_kline_rows = expected_stocks * 48
+                archived_at = now if kline_rows == expected_kline_rows else None
                 main.execute("UPDATE stock_archive_quality SET kline_rows=?,kline_archived_at=?,updated_at=? WHERE trade_date=?",
-                             (kline_rows, archived_at, stamp(), day))
+                             (kline_rows, archived_at, now, day))
+                manifest_row = main.execute(
+                    "SELECT validation_errors_json,expected_stock_kline_rows FROM daily_archive_manifest WHERE trade_date=?",
+                    (day,),
+                ).fetchone()
+                if manifest_row is not None:
+                    existing_errors = json.loads(manifest_row[0] or "[]")
+                    if existing_errors is None:
+                        existing_errors = []
+                    if not isinstance(existing_errors, list) or not all(isinstance(item, str) for item in existing_errors):
+                        raise ValueError("daily archive validation errors are malformed: " + day)
+                    errors = [
+                        item for item in existing_errors
+                        if not item.startswith(("stock five-minute kline rows:", "stock kline provenance rows:"))
+                    ]
+                    source_counts = dict(
+                        main.execute(
+                            "SELECT source,count(*) FROM stock_kline_source WHERE trade_date=? GROUP BY source ORDER BY source",
+                            (day,),
+                        ).fetchall()
+                    )
+                    manifest_expected = manifest_row[1] if manifest_row[1] else expected_kline_rows
+                    if kline_rows != manifest_expected:
+                        errors.append(f"stock five-minute kline rows: expected {manifest_expected}, got {kline_rows}")
+                    provenance_rows = sum(source_counts.values())
+                    if kline_rows > 0 and provenance_rows != expected_stocks:
+                        errors.append(f"stock kline provenance rows: expected {expected_stocks}, got {provenance_rows}")
+                    errors = sorted(errors)
+                    manifest_status = "complete" if not errors and kline_rows == manifest_expected else "incomplete"
+                    completed_at = now if manifest_status == "complete" else None
+                    main.execute(
+                        """UPDATE daily_archive_manifest
+                           SET status=?,stock_kline_rows=?,expected_stock_kline_rows=?,
+                               kline_source_counts_json=?,validation_errors_json=?,
+                               completed_at=?,updated_at=?
+                           WHERE trade_date=?""",
+                        (manifest_status, kline_rows, manifest_expected, encode(source_counts),
+                         encode(errors), completed_at, now, day),
+                    )
                 main.commit()
             except BaseException:
                 main.rollback()

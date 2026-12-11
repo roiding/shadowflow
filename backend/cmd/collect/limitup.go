@@ -27,7 +27,7 @@ func collectLimitUp(cfg config.Config, date, scope string) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	store, err := sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 	if err != nil {
 		return err
 	}

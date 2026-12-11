@@ -64,10 +64,8 @@ func buildAnalyticsForRevision(ctx context.Context, tx *sql.Tx, calendar *tradin
 	if calendar == nil {
 		return nil
 	}
-	if err := ensureAnalyticsSchema(tx); err != nil {
-		return err
-	}
-	if err := buildDailyFeatures(ctx, tx, calendar, revisionID, tradeDate); err != nil {
+	historyCache := make(map[string]map[featureKey]historicalRecord, maxFeatureHistory*2)
+	if err := buildDailyFeatures(ctx, tx, calendar, revisionID, tradeDate, historyCache); err != nil {
 		return err
 	}
 	refs, err := loadAllCurrentRevisionRefs(ctx, tx)
@@ -85,7 +83,7 @@ func buildAnalyticsForRevision(ctx context.Context, tx *sql.Tx, calendar *tradin
 		if following >= maxFeatureHistory-1 {
 			break
 		}
-		if err := buildDailyFeatures(ctx, tx, calendar, ref.RevisionID, ref.TradeDate); err != nil {
+		if err := buildDailyFeatures(ctx, tx, calendar, ref.RevisionID, ref.TradeDate, historyCache); err != nil {
 			return err
 		}
 		throughDate = ref.TradeDate
@@ -94,7 +92,7 @@ func buildAnalyticsForRevision(ctx context.Context, tx *sql.Tx, calendar *tradin
 	return rebuildFutureLabels(ctx, tx, calendar, tradeDate, throughDate)
 }
 
-func buildDailyFeatures(ctx context.Context, tx *sql.Tx, calendar *tradingcalendar.Calendar, revisionID, tradeDate string) error {
+func buildDailyFeatures(ctx context.Context, tx *sql.Tx, calendar *tradingcalendar.Calendar, revisionID, tradeDate string, historyCache map[string]map[featureKey]historicalRecord) error {
 	refs, err := loadCurrentRevisionRefs(ctx, tx, tradeDate, maxFeatureHistory)
 	if err != nil {
 		return err
@@ -108,9 +106,15 @@ func buildDailyFeatures(ctx context.Context, tx *sql.Tx, calendar *tradingcalend
 	}
 	history := make([]map[featureKey]historicalRecord, 0, len(refs))
 	for _, ref := range refs {
-		records, err := loadArchiveHistoryMap(ctx, tx, ref.TradeDate)
-		if err != nil {
-			return err
+		records, cached := historyCache[ref.TradeDate]
+		if !cached {
+			records, err = loadArchiveHistoryMap(ctx, tx, ref.TradeDate)
+			if err != nil {
+				return err
+			}
+			if historyCache != nil {
+				historyCache[ref.TradeDate] = records
+			}
 		}
 		history = append(history, records)
 	}
@@ -138,6 +142,11 @@ func buildDailyFeatures(ctx context.Context, tx *sql.Tx, calendar *tradingcalend
 		crossRank[record.RankType] = append(crossRank[record.RankType], -float64(record.Rank))
 		crossTurnover[record.RankType] = append(crossTurnover[record.RankType], float64(record.Turnover))
 		crossDarkMoney[record.RankType] = append(crossDarkMoney[record.RankType], float64(record.DarkMoney))
+	}
+	for rankType := range crossRank {
+		sort.Float64s(crossRank[rankType])
+		sort.Float64s(crossTurnover[rankType])
+		sort.Float64s(crossDarkMoney[rankType])
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM daily_feature WHERE revision_id=?`, revisionID); err != nil {
 		return err
@@ -213,9 +222,9 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 		if _, err := statement.ExecContext(ctx,
 			revisionID, tradeDate, string(key.rankType), key.market, key.code, record.Name, industryCode,
 			signedActivity, capitalIntensity, controlCoefficient,
-			percentile(-float64(record.Rank), crossRank[key.rankType]),
-			percentile(float64(record.Turnover), crossTurnover[key.rankType]),
-			percentile(float64(record.DarkMoney), crossDarkMoney[key.rankType]),
+			percentileSorted(-float64(record.Rank), crossRank[key.rankType]),
+			percentileSorted(float64(record.Turnover), crossTurnover[key.rankType]),
+			percentileSorted(float64(record.DarkMoney), crossDarkMoney[key.rankType]),
 			historicalPercentile(history, chain, key, 5, func(item historicalRecord) float64 { return float64(item.turnover) }),
 			historicalPercentile(history, chain, key, 10, func(item historicalRecord) float64 { return float64(item.turnover) }),
 			historicalPercentile(history, chain, key, 20, func(item historicalRecord) float64 { return float64(item.turnover) }),
@@ -717,7 +726,10 @@ FROM board_money_5m WHERE trade_date=? AND money_available=1 ORDER BY rank_type,
 			return nil, err
 		}
 		key := featureKey{rankType: graymarket.RankType(rankTypeValue), market: market, code: code}
-		curve := result[key]
+		curve, exists := result[key]
+		if !exists {
+			curve.dark = make([]int64, 0, 48)
+		}
 		curve.dark = append(curve.dark, darkMoney)
 		result[key] = curve
 	}
@@ -743,7 +755,10 @@ FROM stock_research_5m WHERE trade_date=? AND money_available=1 ORDER BY market,
 			return nil, err
 		}
 		key := featureKey{rankType: graymarket.RankStock, market: market, code: code}
-		curve := result[key]
+		curve, exists := result[key]
+		if !exists {
+			curve.dark = make([]int64, 0, 48)
+		}
 		curve.dark = append(curve.dark, darkMoney)
 		result[key] = curve
 	}
@@ -799,6 +814,16 @@ func deriveCurve(values curveValues) derivedCurve {
 	}
 	result.tailAcceleration = deltas[47] - deltas[46]
 	return result
+}
+
+func percentileSorted(value float64, sortedValues []float64) float64 {
+	n := len(sortedValues)
+	if n == 0 {
+		return 0
+	}
+	less := sort.SearchFloat64s(sortedValues, value)
+	upper := sort.Search(n-less, func(i int) bool { return sortedValues[less+i] > value })
+	return (float64(less) + float64(upper)/2) / float64(n)
 }
 
 func percentile(value float64, values []float64) float64 {

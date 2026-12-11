@@ -135,10 +135,11 @@ type fakeStore struct {
 	saveErr         error
 	hasDailyClose   bool
 	hasCloseErr     error
-	quality         []repository.QualitySummary
-	compactErr      error
 	missingKlines   []string
+	missingKlineErr map[string]error
 	dailyCloseRows  []graymarket.RankRecord
+	sealedRevisions []repository.ArchiveRevision
+	sealErr         map[string]error
 }
 
 func (s *fakeStore) SaveIntraday(_ context.Context, _ string, _ graymarket.RankSnapshot, _ bool) error {
@@ -193,9 +194,12 @@ func (s *fakeStore) SaveStockKlines(_ context.Context, _ string, points []grayma
 	return nil
 }
 
-func (s *fakeStore) MissingStockKlineCodes(context.Context, string) ([]string, error) {
+func (s *fakeStore) MissingStockKlineCodes(_ context.Context, tradeDate string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err, ok := s.missingKlineErr[tradeDate]; ok && err != nil {
+		return nil, err
+	}
 	return append([]string(nil), s.missingKlines...), nil
 }
 
@@ -213,14 +217,6 @@ func (s *fakeStore) DailyCloseStocks(_ context.Context, _ string, codes []string
 	return result, nil
 }
 
-func (s *fakeStore) CompactResearch(context.Context, string) ([]repository.QualitySummary, error) {
-	return s.quality, s.compactErr
-}
-
-func (s *fakeStore) HasDailyClose(context.Context, string) (bool, error) {
-	return s.hasDailyClose, s.hasCloseErr
-}
-
 func (s *fakeStore) HasEndOfDayArchive(context.Context, string) (bool, error) {
 	return s.hasDailyClose, s.hasCloseErr
 }
@@ -236,7 +232,14 @@ func (s *fakeStore) Maintain(context.Context, time.Time, int, int) (repository.M
 }
 
 func (s *fakeStore) SealArchiveRevision(_ context.Context, tradeDate, revisionID string) (repository.ArchiveRevision, error) {
-	return repository.ArchiveRevision{TradeDate: tradeDate, RevisionID: revisionID}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err, ok := s.sealErr[tradeDate]; ok && err != nil {
+		return repository.ArchiveRevision{}, err
+	}
+	rev := repository.ArchiveRevision{TradeDate: tradeDate, RevisionID: revisionID}
+	s.sealedRevisions = append(s.sealedRevisions, rev)
+	return rev, nil
 }
 
 func (s *fakeStore) StartRun(_ context.Context, run repository.CollectionRun) error {

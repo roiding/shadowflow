@@ -32,10 +32,9 @@ func TestNewClientWithProxyPoolDefersNetworkUntilPreparation(t *testing.T) {
 
 	result, err := NewClient(context.Background(), config.Config{
 		UpstreamMaxConcurrency: 2, UpstreamRatePerSecond: 10, RequestTimeout: 5_000_000_000,
-		ProxyPoolURL: server.URL, ProxyPoolToken: "token", ProxyPoolRefreshEvery: 60_000_000_000,
-		ProxyPoolRequestTimeout: 5_000_000_000, ProxyPoolMaxAttempts: 3, ProxyPoolFailureLimit: 2,
+		ProxyPoolURL: server.URL, ProxyPoolToken: "token",
+		ProxyPoolRequestTimeout: 5_000_000_000, ProxyPoolMaxAttempts: 3,
 		ProxyPoolCooldown: 120_000_000_000, ProxyPoolProtocols: []string{"http"},
-		ProxyPoolStrategy: "round_robin", ProxyPoolMaxProxies: 10,
 	}, slog.Default())
 	if err != nil {
 		t.Fatal(err)

@@ -9,6 +9,7 @@ import {
   limitUpQualityQueryKey,
   limitUpScopeLabel,
 } from '../api/limitup'
+import { formatShanghaiDateTime } from '../utils/format'
 import './limitup-quality.css'
 
 const STATUS_LABELS: Record<string, string> = {
@@ -17,10 +18,6 @@ const STATUS_LABELS: Record<string, string> = {
   running: '正在采集',
   failed: '采集失败',
   complete: '三池完整',
-}
-
-function collectedTime(value: string) {
-  return new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
 }
 
 export function LimitUpArchivePanel({
@@ -98,7 +95,7 @@ export function LimitUpArchivePanel({
             </p>
           )}
           <p className="event-archive-detail">
-            {quality.complete && quality.day ? `已采集 ${collectedTime(quality.day.fetched_at)}，三池完整发布。` : quality.status === 'disabled' ? '自动事件归档当前关闭；首次历史回补仍可由手动命令执行。' : quality.status === 'failed' ? `最近一次失败：${quality.last_run?.error_message || '未提供错误原因'}。` : '等待盘后事件归档完成。'}
+            {quality.complete && quality.day ? `已采集 ${formatShanghaiDateTime(quality.day.fetched_at)}，三池完整发布。` : quality.status === 'disabled' ? '自动事件归档当前关闭；首次历史回补仍可由手动命令执行。' : quality.status === 'failed' ? `最近一次失败：${quality.last_run?.error_message || '未提供错误原因'}。` : '等待盘后事件归档完成。'}
             {quality.latest_trade_date ? ` 最近完整日期：${quality.latest_trade_date}。` : ''}
           </p>
           {failureNotice && quality.complete && <p className="event-archive-failure" role="alert">{failureNotice}</p>}

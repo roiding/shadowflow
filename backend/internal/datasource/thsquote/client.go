@@ -46,10 +46,29 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = DefaultBaseURL
 	}
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 20 * time.Second}
+	if httpClient == nil || httpClient == http.DefaultClient {
+		httpClient = &http.Client{Transport: newPooledTransport(), Timeout: 20 * time.Second}
+	} else if httpClient.Transport == nil || httpClient.Transport == http.DefaultTransport {
+		cloned := *httpClient
+		cloned.Transport = newPooledTransport()
+		httpClient = &cloned
 	}
 	return &Client{baseURL: baseURL, snapshotBaseURL: snapshotURL(baseURL), httpClient: httpClient, clock: time.Now}
+}
+
+func newPooledTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone()
+		transport.MaxIdleConns = 64
+		transport.MaxIdleConnsPerHost = 16
+		transport.IdleConnTimeout = 90 * time.Second
+		return transport
+	}
+	return &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+	}
 }
 
 func (c *Client) WithClock(clock func() time.Time) *Client {

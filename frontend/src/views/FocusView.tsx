@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, CalendarDays, Copy, Crosshair, Filter, Plus, Save, Search, Trash2, Upload } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { CalendarDays, Copy, Crosshair, Filter, Plus, Save, Search, Trash2, Upload } from 'lucide-react'
 
 import type {
   FocusConceptCandidate,
@@ -13,7 +13,9 @@ import type {
   FocusScanRequest,
   FocusStockCandidate,
 } from '../api/types'
+import { EmptyState, InlineNotice } from '../components/Notice'
 import { matchesSearchText } from '../pinyinSearch'
+import { formatMoney, formatNumber, signedClass } from '../utils/format'
 
 const FOCUS_TEMPLATE_KEY = 'shadowflow.focus.templates.v1'
 
@@ -64,23 +66,6 @@ function focusRequestFromJSON(value: string): FocusScanRequest | null {
 
 function isFocusStock(record: FocusConceptCandidate | FocusStockCandidate): record is FocusStockCandidate {
   return 'concepts' in record
-}
-
-function formatNumber(value: number, digits = 0) {
-  if (!Number.isFinite(value)) return '--'
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: digits, minimumFractionDigits: digits }).format(value)
-}
-
-function formatMoney(value: number) {
-  if (!Number.isFinite(value)) return '--'
-  const abs = Math.abs(value)
-  const unit = abs >= 100000000 ? '亿' : abs >= 10000 ? '万' : ''
-  const divisor = unit === '亿' ? 100000000 : unit === '万' ? 10000 : 1
-  return `${value < 0 ? '-' : ''}${formatNumber(abs / divisor, unit ? 2 : 0)}${unit}`
-}
-
-function signedClass(value: number) {
-  return value > 0 ? 'positive' : value < 0 ? 'negative' : 'neutral'
 }
 
 export function FocusView({ request, onScan, result, loading, error, linkageAsOf, onQuickLinkage }: {
@@ -261,12 +246,4 @@ function formatFocusActual(field: FocusField, value: number) {
 function FocusValues({ days, field }: { days: FocusDailyMetric[]; field: FocusField }) {
   const signed = ['change_pct', 'dark_money', 'regular_money', 'main_money_inflow'].includes(field)
   return <td><div className="focus-values" style={{ gridTemplateColumns: `repeat(${days.length}, minmax(64px, auto))` }}>{days.map((day) => <span key={day.trade_date}><small>{day.trade_date.slice(5)}</small><b className={signed ? signedClass(day[field]) : ''}>{formatFocusMetric(day, field)}</b></span>)}</div></td>
-}
-
-function InlineNotice({ text }: { text: string }) {
-  return <div className="inline-notice error"><AlertTriangle size={15} />{text}</div>
-}
-
-function EmptyState({ icon, title, detail }: { icon: ReactNode; title: string; detail: string }) {
-  return <div className="empty-state">{icon}<strong>{title}</strong><span>{detail}</span></div>
 }

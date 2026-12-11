@@ -63,10 +63,6 @@ type TodayInput struct {
 	// LiveQuotes is the optional intraday quote snapshot used to fill display
 	// fields. Quotes never change the score or the order.
 	LiveQuotes map[string]LiveQuote
-	// CandidateHistory contains each candidate's own historical samples at
-	// the same intraday minute. It is intentionally per-stock: turnover and
-	// fund-flow levels are not comparable across stocks.
-	CandidateHistory map[string]CandidateHistoryMetrics
 	// CandidateFilter restricts the scored candidate pool after deriving
 	// full-universe historical normalisation.
 	CandidateFilter map[string]struct{}
@@ -602,7 +598,6 @@ func buildTodayCandidates(
 		strength  float64
 	}
 	items := make([]scoredCandidate, 0, len(byCandidate))
-	maxStrength := 0.0
 	for code, links := range byCandidate {
 		candidateSealDays := len(allSealDates[code])
 		affinities := make([]affinityLink, 0, len(links))
@@ -660,7 +655,6 @@ func buildTodayCandidates(
 		if strength <= 0 || lastShared == "" {
 			continue
 		}
-		maxStrength = math.Max(maxStrength, strength)
 		topLinks := make([]CandidateLink, 0, min(5, len(affinities)))
 		for _, item := range affinities {
 			if len(topLinks) >= 5 {
@@ -696,12 +690,6 @@ func buildTodayCandidates(
 				ThemeTags:    []ThemeTag{},
 			},
 		})
-	}
-	for index := range items {
-		item := &items[index]
-		// Keep the historical evidence raw here. The final blend is applied
-		// after live quotes and the explicit limit-up chart mainline are available.
-		item.candidate.HistoryScore = normalise(item.strength, maxStrength)
 	}
 	sort.SliceStable(items, func(left, right int) bool {
 		if items[left].strength != items[right].strength {
@@ -757,7 +745,40 @@ func todayThemeCommonDays(
 	if len(membership) == 0 {
 		return 0, 0
 	}
-	themeDays := membership[cluster.Code]
+	indexed := indexThemeDayMembership(membership)
+	return todayThemeCommonDaysIndexed(candidateCode, cluster, sealDates, indexed[cluster.Code])
+}
+
+func indexThemeDayMembership(
+	membership map[string]map[string][]string,
+) map[string]map[string]map[string]struct{} {
+	if len(membership) == 0 {
+		return nil
+	}
+	indexed := make(map[string]map[string]map[string]struct{}, len(membership))
+	for themeCode, byDate := range membership {
+		if len(byDate) == 0 {
+			continue
+		}
+		dates := make(map[string]map[string]struct{}, len(byDate))
+		for date, codes := range byDate {
+			set := make(map[string]struct{}, len(codes))
+			for _, code := range codes {
+				set[code] = struct{}{}
+			}
+			dates[date] = set
+		}
+		indexed[themeCode] = dates
+	}
+	return indexed
+}
+
+func todayThemeCommonDaysIndexed(
+	candidateCode string,
+	cluster ThemeCluster,
+	sealDates map[string]map[string]struct{},
+	themeDays map[string]map[string]struct{},
+) (int, int) {
 	if len(themeDays) == 0 {
 		return 0, 0
 	}
@@ -784,18 +805,8 @@ func todayThemeCommonDays(
 			if !classified {
 				continue
 			}
-			hasCandidate, hasMember := false, false
-			for _, code := range codes {
-				if code == candidateCode {
-					hasCandidate = true
-				}
-				if code == member {
-					hasMember = true
-				}
-				if hasCandidate && hasMember {
-					break
-				}
-			}
+			_, hasCandidate := codes[candidateCode]
+			_, hasMember := codes[member]
 			if hasCandidate && hasMember {
 				edgeDays = append(edgeDays, date)
 			}
@@ -809,6 +820,18 @@ func todayThemeCommonDays(
 		}
 	}
 	return len(union), qualifiedEdges
+}
+
+func resetDeprecatedCandidateMetrics(candidate *TodayCandidate) {
+	candidate.TurnoverPercentile = nil
+	candidate.MainFlowPercentile = nil
+	candidate.DarkFlowPercentile = nil
+	candidate.DarkMoney = nil
+	candidate.DarkMoneyPct = nil
+	candidate.darkMoneyAvailable = false
+	candidate.TurnoverHistoryDays = 0
+	candidate.MainFlowHistoryDays = 0
+	candidate.DarkFlowHistoryDays = 0
 }
 
 // scoreTodayCandidatesV2 implements the low-request ranking. Membership in a
@@ -828,28 +851,17 @@ func scoreTodayCandidatesV2(
 	if len(candidates) == 0 {
 		return candidates
 	}
+	indexedMembership := indexThemeDayMembership(dayMembership)
 	kept := make([]TodayCandidate, 0, len(candidates))
 	for index := range candidates {
 		candidate := &candidates[index]
 		candidate.MainlineCodes = make([]string, 0, len(candidate.themeFits))
-		candidate.ThemeEvidence = []TodayThemeEvidence{}
+		candidate.ThemeEvidence = make([]TodayThemeEvidence, 0, len(candidate.themeFits))
 		candidate.MainlineScore = 0
 		candidate.MainlineFit = 0
 		candidate.HistoryScore = 0
-		for _, fit := range candidate.themeFits {
-			candidate.MainlineCodes = append(candidate.MainlineCodes, fit.Cluster.Code)
-		}
-		candidate.CrossMainlineCount = len(candidate.MainlineCodes)
-		candidate.LimitRatio = limitUpRatio(candidate.Code) * 100
-		candidate.TurnoverPercentile = nil
-		candidate.MainFlowPercentile = nil
-		candidate.DarkFlowPercentile = nil
-		candidate.DarkMoney = nil
-		candidate.DarkMoneyPct = nil
-		candidate.darkMoneyAvailable = false
-		candidate.TurnoverHistoryDays = 0
-		candidate.MainFlowHistoryDays = 0
-		candidate.DarkFlowHistoryDays = 0
+		candidate.LimitRatio = limitUpRatio(candidate.Code, candidate.Name) * 100
+		resetDeprecatedCandidateMetrics(candidate)
 		candidate.BrokenDiscount = 0
 		if len(candidate.themeFits) == 0 {
 			// Candidates without explicit membership in a live direction have
@@ -861,8 +873,8 @@ func scoreTodayCandidatesV2(
 		for _, fit := range candidate.themeFits {
 			cluster := fit.Cluster
 			memberCount := max(1, cluster.MemberCount)
-			commonDays, qualifiedEdges := todayThemeCommonDays(
-				candidate.Code, cluster, sealDates, dayMembership,
+			commonDays, qualifiedEdges := todayThemeCommonDaysIndexed(
+				candidate.Code, cluster, sealDates, indexedMembership[cluster.Code],
 			)
 			historyBoost := float64(commonDays) / (float64(commonDays) + TodayCommonDayDecay)
 			contribution := fit.Fit * (TodayMembershipBase + TodayMembershipHistoryBoost*historyBoost)
@@ -883,6 +895,19 @@ func scoreTodayCandidatesV2(
 			candidate.MainlineFit = math.Max(candidate.MainlineFit, contribution)
 			candidate.HistoryScore = math.Max(candidate.HistoryScore, historyBoost)
 		}
+		sort.SliceStable(candidate.ThemeEvidence, func(left, right int) bool {
+			if candidate.ThemeEvidence[left].Contribution != candidate.ThemeEvidence[right].Contribution {
+				return candidate.ThemeEvidence[left].Contribution > candidate.ThemeEvidence[right].Contribution
+			}
+			if candidate.ThemeEvidence[left].Strength != candidate.ThemeEvidence[right].Strength {
+				return candidate.ThemeEvidence[left].Strength > candidate.ThemeEvidence[right].Strength
+			}
+			return candidate.ThemeEvidence[left].Code < candidate.ThemeEvidence[right].Code
+		})
+		for _, evidence := range candidate.ThemeEvidence {
+			candidate.MainlineCodes = append(candidate.MainlineCodes, evidence.Code)
+		}
+		candidate.CrossMainlineCount = len(candidate.MainlineCodes)
 		combined := 1.0
 		for _, quota := range memberQuota {
 			combined *= 1 - quota
@@ -894,9 +919,6 @@ func scoreTodayCandidatesV2(
 		}
 		candidate.Score = clamp01((100*(1-combined)*discount)/100) * 100
 		candidate.LiveAvailable = populateLiveCandidate(candidate, live)
-		candidate.DarkMoney = nil
-		candidate.DarkMoneyPct = nil
-		candidate.darkMoneyAvailable = false
 		candidate.RiskFlags = []string{}
 		if live != nil && !candidate.LiveAvailable {
 			candidate.RiskFlags = append(candidate.RiskFlags, "未取得盘中行情")
@@ -1044,7 +1066,8 @@ func populateLiveCandidate(candidate *TodayCandidate, quotes map[string]LiveQuot
 	}
 	change := quote.ChangePct
 	turnover := quote.TurnoverRate
-	limitRatio := limitUpRatio(candidate.Code)
+	limitRatio := limitUpRatio(candidate.Code, candidate.Name)
+	candidate.LimitRatio = limitRatio * 100
 	distance := math.Max(0, limitRatio-change)
 	changePercent := change * 100
 	turnoverPercent := turnover * 100
@@ -1159,7 +1182,7 @@ func candidateRiskScore(candidate *TodayCandidate) candidateRisk {
 	return candidateRisk{score: score, flags: flags}
 }
 
-func limitUpRatio(code string) float64 {
+func limitUpRatio(code, name string) float64 {
 	switch {
 	case strings.HasPrefix(code, "300"), strings.HasPrefix(code, "301"),
 		strings.HasPrefix(code, "688"), strings.HasPrefix(code, "689"):
@@ -1167,6 +1190,9 @@ func limitUpRatio(code string) float64 {
 	case strings.HasPrefix(code, "4"), strings.HasPrefix(code, "8"), strings.HasPrefix(code, "92"):
 		return 0.30
 	default:
+		if isSTStock(name) {
+			return 0.05
+		}
 		return 0.10
 	}
 }

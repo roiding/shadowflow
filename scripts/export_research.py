@@ -9,6 +9,7 @@ import csv
 from datetime import date
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -69,7 +70,7 @@ DATASETS = {
          AND target_current.revision_id=label.target_revision_id
         WHERE current.trade_date BETWEEN ? AND ?
           AND target_current.trade_date IS NOT NULL
-        ORDER BY label.signal_date,label.horizon,label.rank_type,label.code
+        ORDER BY label.signal_date,label.horizon,label.rank_type,label.code,label.target_revision_id
         """,
     ),
     "future_label_history": (
@@ -149,24 +150,30 @@ def parse_args() -> argparse.Namespace:
 def open_read_only(path: Path) -> sqlite3.Connection:
     if not path.is_file():
         raise SystemExit(f"database not found: {path}")
-    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    connection = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro",
+        uri=True,
+        isolation_level=None,
+    )
     connection.row_factory = sqlite3.Row
     return connection
 
 
 @contextmanager
 def frozen_database(path: Path):
-    # A disk-backed online backup fixes one database version without holding
-    # a source read transaction throughout CSV/Parquet generation.
-    with tempfile.TemporaryDirectory(prefix="shadowflow-export-db-") as directory:
-        with closing(sqlite3.connect(Path(directory) / "snapshot.db")) as snapshot:
-            with closing(open_read_only(path)) as source:
-                source.backup(snapshot, pages=1024, sleep=0.01)
-            snapshot.row_factory = sqlite3.Row
-            prepare_export_revisions(snapshot)
-            snapshot.commit()
-            snapshot.execute("PRAGMA query_only=ON")
-            yield snapshot
+    # Hold a repeatable-read snapshot directly on the read-only connection with
+    # an in-memory TEMP table instead of copying multi-GiB raw tables to /tmp.
+    with closing(open_read_only(path)) as connection:
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("BEGIN")
+        try:
+            connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            prepare_export_revisions(connection)
+            connection.execute("PRAGMA query_only=ON")
+            yield connection
+        finally:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
 
 
 def prepare_export_revisions(connection: sqlite3.Connection) -> None:
@@ -312,12 +319,18 @@ def export_parquet(
         raise SystemExit("Parquet export requires pyarrow: python3 -m pip install pyarrow") from error
     schema = table_schema(connection, table)
     cursor = connection.execute(query, parameters)
+    desc_index = {item[0]: idx for idx, item in enumerate(cursor.description)}
+    col_indices = [desc_index[name] for name in schema.names]
     count = 0
     writer = pq.ParquetWriter(output, schema=schema, compression="zstd")
     try:
         for batch in batches(cursor, batch_size):
-            rows = [{column: row[column] for column in schema.names} for row in batch]
-            writer.write_table(pa.Table.from_pylist(rows, schema=schema))
+            columns = list(zip(*batch))
+            arrays = [
+                pa.array(columns[col_idx], type=field.type)
+                for col_idx, field in zip(col_indices, schema)
+            ]
+            writer.write_table(pa.Table.from_arrays(arrays, schema=schema))
             count += len(batch)
     finally:
         writer.close()
@@ -360,7 +373,7 @@ def export_bundle(args: argparse.Namespace) -> None:
             "to_date": args.to_date,
             "revisions": revisions,
             "datasets": {},
-            "snapshot": "sqlite-online-backup",
+            "snapshot": "sqlite-readonly-repeatable-read",
             "scope": "current-complete-sealed-archives",
             "future_label_history_scope": "alias-of-current-future-labels",
             "feature_calendar_evidence": "daily_feature_set.calendar_window_json",
@@ -405,6 +418,13 @@ def export_bundle(args: argparse.Namespace) -> None:
             """)
             manifest["labels"]["legacy_scope"] = "quarantined-historical-evidence-no-current-raw-materialization-guarantee"
         for name, (table, query) in datasets.items():
+            if name == "future_label_history" and "future_labels" in manifest["datasets"]:
+                if args.format in ("csv", "both"):
+                    shutil.copyfile(staging / "future_labels.csv", staging / "future_label_history.csv")
+                if args.format in ("parquet", "both"):
+                    shutil.copyfile(staging / "future_labels.parquet", staging / "future_label_history.parquet")
+                manifest["datasets"][name] = dict(manifest["datasets"]["future_labels"])
+                continue
             if name in ("future_labels", "future_label_history"):
                 query = query.replace("WHERE current.trade_date BETWEEN ? AND ?",
                                       "WHERE current.trade_date BETWEEN ? AND ? AND " + qualification)

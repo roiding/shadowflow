@@ -310,8 +310,14 @@ func TestLimitUpEventsDisabledByParentOrOwnKind(testingT *testing.T) {
 			if scheduler.kindEnabled("end-of-day-events") {
 				testingT.Fatal("event kind remained enabled")
 			}
-			if !scheduler.kindEnabled("minute") || !scheduler.kindEnabled("end-of-day-industry") {
+			if !scheduler.kindEnabled("minute") {
+				testingT.Fatal("event disablement changed existing minute jobs")
+			}
+			if testCase.name == "own" && !scheduler.kindEnabled("end-of-day-industry") {
 				testingT.Fatal("event disablement changed existing minute or funds jobs")
+			}
+			if testCase.name == "parent" && scheduler.kindEnabled("end-of-day-industry") {
+				testingT.Fatal("parent end-of-day disablement left funds part enabled")
 			}
 			now := time.Date(2026, 9, 7, 16, 10, 5, 0, scheduler.location)
 			jobs.setDue(newScheduledJob("end-of-day-events", now, "2026-09-07"))

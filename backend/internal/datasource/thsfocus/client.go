@@ -61,29 +61,49 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 	if targetBaseURL == "" {
 		targetBaseURL = DefaultBaseURL
 	}
-	timeout := defaultHTTPTimeout
-	transport := http.DefaultTransport
-	if httpClient != nil {
-		if httpClient.Timeout > 0 {
-			timeout = httpClient.Timeout
-		}
-		if httpClient.Transport != nil {
-			transport = httpClient.Transport
-		}
+	rejectRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
-	rejectingClient := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	var transportClient *http.Client
+	if httpClient == nil || httpClient == http.DefaultClient {
+		transportClient = &http.Client{
+			Transport:     newPooledTransport(),
+			Timeout:       defaultHTTPTimeout,
+			CheckRedirect: rejectRedirect,
+		}
+	} else {
+		transportClient = httpClient
+		if transportClient.Transport == nil || transportClient.Transport == http.DefaultTransport {
+			transportClient.Transport = newPooledTransport()
+		}
+		if transportClient.Timeout <= 0 {
+			transportClient.Timeout = defaultHTTPTimeout
+		}
+		if transportClient.CheckRedirect == nil {
+			transportClient.CheckRedirect = rejectRedirect
+		}
 	}
 	return &Client{
 		baseURL:     targetBaseURL,
 		ozoneURL:    DefaultOzoneURL,
-		httpClient:  rejectingClient,
+		httpClient:  transportClient,
 		minInterval: defaultMinInterval,
 		clock:       time.Now,
+	}
+}
+
+func newPooledTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone()
+		transport.MaxIdleConns = 64
+		transport.MaxIdleConnsPerHost = 16
+		transport.IdleConnTimeout = 90 * time.Second
+		return transport
+	}
+	return &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
 	}
 }
 

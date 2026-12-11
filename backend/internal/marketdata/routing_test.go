@@ -111,3 +111,54 @@ func TestRouterContinuesAfterBackupFailure(t *testing.T) {
 		t.Fatalf("third provider was not attempted: %d", third.count())
 	}
 }
+
+func TestRouterPrimaryTimeoutTriggersCooldownAndFailover(t *testing.T) {
+	primaryCalls := 0
+	backupCalls := 0
+	router, err := NewRouter("quotes", []NamedProvider[string]{
+		{Name: "eastmoney", Source: "primary"},
+		{Name: "ths", Source: "backup"},
+	}, RouterOptions{Cooldown: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	err = router.Do(parentCtx, func(ctx context.Context, source string) error {
+		if source == "primary" {
+			primaryCalls++
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		backupCalls++
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected failover to backup after primary sub-context timeout, got %v", err)
+	}
+	if primaryCalls != 1 || backupCalls != 1 {
+		t.Fatalf("unexpected call counts after timeout failover: primary=%d backup=%d", primaryCalls, backupCalls)
+	}
+	if router.primaryHealthy() {
+		t.Fatal("timed-out primary should be marked cooling down")
+	}
+
+	if err := router.Do(context.Background(), func(_ context.Context, source string) error {
+		if source == "primary" {
+			primaryCalls++
+		} else {
+			backupCalls++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if primaryCalls != 1 || backupCalls != 2 {
+		t.Fatalf("cooled primary should be skipped on subsequent call: primary=%d backup=%d", primaryCalls, backupCalls)
+	}
+}

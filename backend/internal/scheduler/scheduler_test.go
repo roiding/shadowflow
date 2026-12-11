@@ -427,9 +427,7 @@ func TestRecoveryTradeDateOnlyRunsOutsideTradingSession(t *testing.T) {
 }
 
 type recordingJobStore struct {
-	finished    chan ScheduledJob
-	attemptsSum int
-	attemptsErr error
+	finished chan ScheduledJob
 }
 
 func (s *recordingJobStore) EnsureScheduledJob(context.Context, ScheduledJob) error { return nil }
@@ -449,9 +447,6 @@ func (*recordingJobStore) DueScheduledJobs(context.Context, time.Time, int) ([]S
 	return nil, nil
 }
 func (*recordingJobStore) ExpireLeasedJobs(context.Context, time.Time) error { return nil }
-func (s *recordingJobStore) SumJobAttempts(context.Context, string, string) (int, error) {
-	return s.attemptsSum, s.attemptsErr
-}
 
 func TestNoopJobStoreClaimsIncrementAttempts(t *testing.T) {
 	now := time.Now()
@@ -1237,5 +1232,187 @@ func TestProxyPrewarmArchivePartsCompletionCheck(testingT *testing.T) {
 	}
 	if len(disabledPartsCollector.prewarmCalls) != 0 {
 		testingT.Fatalf("expected 0 prewarm calls when all enabled parts exist, got: %v", disabledPartsCollector.prewarmCalls)
+	}
+}
+
+func TestWeeklyKlineScheduleRespectsLastTradingDayOfWeek(t *testing.T) {
+	// Normal week: 2026-09-07 (Mon) .. 2026-09-11 (Fri).
+	// Holiday Friday week: 2026-09-14 (Mon) .. 2026-09-18 (Fri holiday), so Thu 2026-09-17 is last trading day.
+	calendar, err := tradingcalendar.NewCalendar([]string{"2026-09-18"}, nil, "2026-12-31")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		date string
+		want bool
+	}{
+		{"2026-09-07", false}, // Mon
+		{"2026-09-10", false}, // Thu of normal week
+		{"2026-09-11", true},  // Fri of normal week
+		{"2026-09-12", false}, // Sat
+		{"2026-09-16", false}, // Wed of holiday-Fri week
+		{"2026-09-17", true},  // Thu (last trading day when Fri is holiday)
+		{"2026-09-18", false}, // Fri holiday
+	} {
+		jobs := &replayRecordingJobStore{}
+		s, err := New(&prewarmRecordingCollector{}, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+			Jobs:                jobs,
+			ProxyPrewarmEnabled: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		day, err := time.ParseInLocation("2006-01-02", tc.date, s.location)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.isWeeklyKlineDay(day); got != tc.want {
+			t.Fatalf("%s isWeeklyKlineDay = %v, want %v", tc.date, got, tc.want)
+		}
+		at1800 := day.Add(18 * time.Hour)
+		wantKind := ""
+		if tc.want {
+			wantKind = "weekly-kline"
+		}
+		if got := s.jobKind(at1800); got != wantKind {
+			t.Fatalf("%s 18:00 jobKind = %q, want %q", tc.date, got, wantKind)
+		}
+
+		// Restart at 18:02 should enqueue weekly-kline & proxy-prewarm-stock-kline ONLY on the week's last trading day.
+		if calendar.IsTradingDay(day) {
+			s.enqueueReplayableJobs(context.Background(), day.Add(18*time.Hour+2*time.Minute))
+			var sawWeekly, sawPrewarm bool
+			for _, job := range jobs.jobs {
+				if job.Kind == "weekly-kline" {
+					sawWeekly = true
+				}
+				if job.Kind == "proxy-prewarm-stock-kline" {
+					sawPrewarm = true
+				}
+			}
+			if sawWeekly != tc.want || sawPrewarm != tc.want {
+				t.Fatalf("%s replay weekly=%v prewarm=%v, want %v", tc.date, sawWeekly, sawPrewarm, tc.want)
+			}
+		}
+	}
+}
+
+type progressBypassProbeCollector struct {
+	partArchivePrewarmCollector
+	progressCalls int
+	collectedPart []graymarket.RankType
+}
+
+func (c *progressBypassProbeCollector) RecoverEndOfDayProgress(context.Context, time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.progressCalls++
+	return nil
+}
+
+func (c *progressBypassProbeCollector) CollectEndOfDayPart(_ context.Context, _ time.Time, rankType graymarket.RankType) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.collectedPart = append(c.collectedPart, rankType)
+	return nil
+}
+
+func TestDisabledEndOfDaySuppressesPartsAndStartupRecoveryRespectsGates(t *testing.T) {
+	calendar, err := tradingcalendar.NewCalendar(nil, nil, "2026-12-31")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentDisabledProbe := &progressBypassProbeCollector{
+		partArchivePrewarmCollector: partArchivePrewarmCollector{parts: map[graymarket.RankType]bool{}},
+	}
+	sParent, err := New(parentDisabledProbe, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+		DisabledKinds: map[string]struct{}{"end-of-day": {}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"end-of-day", "end-of-day-industry", "end-of-day-concept", "end-of-day-stock"} {
+		if sParent.kindEnabled(kind) {
+			t.Fatalf("expected %s disabled when parent end-of-day is disabled", kind)
+		}
+	}
+	now := time.Date(2026, 9, 7, 17, 0, 0, 0, sParent.location)
+	if err := sParent.recoverArchive(context.Background(), "2026-09-07", now); err != nil {
+		t.Fatalf("recoverArchive with disabled end-of-day failed: %v", err)
+	}
+	if parentDisabledProbe.progressCalls != 0 || len(parentDisabledProbe.collectedPart) != 0 {
+		t.Fatalf("disabled end-of-day ran during recovery: progress=%d parts=%v",
+			parentDisabledProbe.progressCalls, parentDisabledProbe.collectedPart)
+	}
+
+	partialProbe := &progressBypassProbeCollector{
+		partArchivePrewarmCollector: partArchivePrewarmCollector{
+			parts: map[graymarket.RankType]bool{graymarket.RankIndustry: true},
+		},
+	}
+	sPartial, err := New(partialProbe, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+		DisabledKinds: map[string]struct{}{"end-of-day-stock": {}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sPartial.recoverArchive(context.Background(), "2026-09-07", now); err != nil {
+		t.Fatalf("recoverArchive with disabled stock part failed: %v", err)
+	}
+	if partialProbe.progressCalls != 0 {
+		t.Fatalf("RecoverEndOfDayProgress bypassed disabled end-of-day-stock")
+	}
+	if len(partialProbe.collectedPart) != 1 || partialProbe.collectedPart[0] != graymarket.RankConcept {
+		t.Fatalf("expected only missing enabled concept part collected, got %v", partialProbe.collectedPart)
+	}
+}
+
+func TestCheckDoesNotDoubleEnqueueFocusOrStorageArchiveAndReplaysMaintenanceSet(t *testing.T) {
+	calendar, err := tradingcalendar.NewCalendar(nil, nil, "2026-12-31")
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := &supplementaryTestCollector{}
+	jobs := newLimitUpTestJobStore()
+	s, err := New(collector, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+		Jobs:                  jobs,
+		LimitUpArchiveEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	focusTick := time.Date(2026, 9, 7, 16, 45, 5, 0, s.location)
+	s.check(context.Background(), focusTick)
+	waitForFinishedKind(t, jobs, "ths-focus")
+	s.jobsWG.Wait()
+	if got := len(jobs.ensuredKind("ths-focus")); got != 1 {
+		t.Fatalf("expected ths-focus ensured once on 16:45 tick, got %d", got)
+	}
+
+	storageTick := time.Date(2026, 9, 7, 20, 30, 5, 0, s.location)
+	s.check(context.Background(), storageTick)
+	waitForFinishedKind(t, jobs, "storage-archive")
+	s.jobsWG.Wait()
+	if got := len(jobs.ensuredKind("storage-archive")); got != 1 {
+		t.Fatalf("expected storage-archive ensured once on 20:30 tick, got %d", got)
+	}
+
+	replayJobs := &replayRecordingJobStore{}
+	sReplay, err := New(collector, calendar, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+		Jobs: replayJobs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sReplay.enqueueReplayableJobs(context.Background(), time.Date(2026, 9, 7, 21, 0, 0, 0, sReplay.location))
+	counts := map[string]int{}
+	for _, job := range replayJobs.jobs {
+		counts[job.Kind]++
+	}
+	for _, required := range []string{"cleanup", "maintenance", "storage-archive"} {
+		if counts[required] != 1 {
+			t.Fatalf("expected %s replayed once, counts=%v", required, counts)
+		}
 	}
 }

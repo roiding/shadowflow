@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/roiding/shadowflow/internal/config"
 	"github.com/roiding/shadowflow/internal/repository"
@@ -30,25 +31,50 @@ type result struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func validateRange(from, to string) (time.Time, time.Time, error) {
+	if to == "" {
+		return time.Time{}, time.Time{}, errors.New("-to is required")
+	}
+	day, err := time.Parse("2006-01-02", from)
+	if err != nil || day.Format("2006-01-02") != from {
+		return time.Time{}, time.Time{}, fmt.Errorf("from must use YYYY-MM-DD")
+	}
+	through, err := time.Parse("2006-01-02", to)
+	if err != nil || through.Format("2006-01-02") != to {
+		return time.Time{}, time.Time{}, fmt.Errorf("to must use YYYY-MM-DD")
+	}
+	if through.Before(day) {
+		return time.Time{}, time.Time{}, fmt.Errorf("to must not precede from")
+	}
+	if from < startDate {
+		return time.Time{}, time.Time{}, fmt.Errorf("native history may not start before %s", startDate)
+	}
+	return day, through, nil
+}
+
+func run(args []string) error {
 	var from, to string
-	flag.StringVar(&from, "from", startDate, "inclusive native history start")
-	flag.StringVar(&to, "to", "", "inclusive last trade date")
-	flag.Parse()
-	if from != startDate {
-		return fmt.Errorf("native history may not start before %s", startDate)
+	flags := flag.NewFlagSet("native-kline-seal", flag.ContinueOnError)
+	flags.StringVar(&from, "from", startDate, "inclusive native history start")
+	flags.StringVar(&to, "to", "", "inclusive last trade date")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	day, through, err := validateRange(from, to)
+	if err != nil {
+		return err
 	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	store, err := sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 	if err != nil {
 		return err
 	}
@@ -58,27 +84,16 @@ func run() error {
 		return fmt.Errorf("load analytics calendar: %w", err)
 	}
 	store.WithAnalyticsCalendar(calendar)
-	if to == "" {
-		fmt.Fprintln(os.Stderr, "-to is required")
-		os.Exit(2)
-	}
-	if _, err := time.Parse("2006-01-02", to); err != nil {
-		return fmt.Errorf("to must use YYYY-MM-DD")
-	}
 	output := make([]result, 0, 64)
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetEscapeHTML(false)
-	day, err := time.Parse("2006-01-02", from)
-	if err != nil {
-		return err
-	}
-	through, err := time.Parse("2006-01-02", to)
-	if err != nil {
-		return err
-	}
 	for !day.After(through) {
+		currentDay := day
 		date := day.Format("2006-01-02")
 		day = day.AddDate(0, 0, 1)
+		if calendar != nil && !calendar.IsTradingDay(currentDay) {
+			continue
+		}
 		item := seal(context.Background(), store, date)
 		output = append(output, item)
 		if err := encoder.Encode(item); err != nil {

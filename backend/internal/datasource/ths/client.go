@@ -56,9 +56,16 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 	if targetURL == "" {
 		targetURL = DefaultBaseURL
 	}
-	transportClient := httpClient
-	if transportClient == nil {
-		transportClient = &http.Client{Timeout: 30 * time.Second}
+	var transportClient *http.Client
+	if httpClient == nil || httpClient == http.DefaultClient {
+		transportClient = &http.Client{Transport: newPooledTransport(), Timeout: 30 * time.Second}
+	} else {
+		transportClient = httpClient
+		if transportClient.Transport == nil || transportClient.Transport == http.DefaultTransport {
+			cloned := *httpClient
+			cloned.Transport = newPooledTransport()
+			transportClient = &cloned
+		}
 	}
 	return &Client{
 		baseURL:       targetURL,
@@ -638,10 +645,19 @@ func (client *Client) readIntradayPages(
 	return intradayPageResult{Events: events, Meta: firstMeta, Status: tradeStatus, StatusName: tradeStatusName}, nil
 }
 
-func (client *Client) fetchSealedPage(ctx context.Context, pageNumber int, date, dateDigits, scope string) (
-	[]limitup.Event, json.RawMessage, parsedPageMeta, string, string, error,
-) {
-	return client.fetchIntradayPage(ctx, pageNumber, date, dateDigits, scope, limitup.PoolSealed)
+func newPooledTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone()
+		transport.MaxIdleConns = 64
+		transport.MaxIdleConnsPerHost = 16
+		transport.IdleConnTimeout = 90 * time.Second
+		return transport
+	}
+	return &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+	}
 }
 
 func (client *Client) fetchIntradayPage(

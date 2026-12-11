@@ -214,7 +214,11 @@ FROM stock_kline_source WHERE trade_date=? GROUP BY source ORDER BY source`, tra
 		manifest.ValidationErrors = append(manifest.ValidationErrors, "stock archive quality is missing")
 	} else {
 		validateCount("stock daily close rows", manifest.StockCloseRows, manifest.ExpectedStockRows)
-		validateCount("stock money rows", manifest.StockMoneyRows, expectedStockKlineStocks*48)
+		expectedMoneyStocks := expectedStockKlineStocks
+		if expectedMoneyStocks == 0 {
+			expectedMoneyStocks = manifest.ExpectedStockRows
+		}
+		validateCount("stock money rows", manifest.StockMoneyRows, expectedMoneyStocks*48)
 	}
 	// Daily funding archives are sealed independently from the weekly kline
 	// archive. Keep kline counts and provenance in the manifest for inspection,

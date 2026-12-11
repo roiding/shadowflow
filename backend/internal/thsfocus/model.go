@@ -118,24 +118,31 @@ func ValidCode(code string) bool {
 	return stockCodePattern.MatchString(code)
 }
 
+// IsUncategorizedThemeName reports whether a block or tab name is a residual
+// "other / unclassified" bucket rather than a real shared theme.
+func IsUncategorizedThemeName(name string) bool {
+	name = strings.TrimSpace(name)
+	for _, term := range unclassifiedThemeNames {
+		if name == term {
+			return true
+		}
+	}
+	for _, prefix := range unclassifiedThemePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsUsableThemeBlock excludes buckets that do not identify a tradable reason.
 // The source can return a residual bucket such as "其他概念", or a block whose
 // stocks have no reason_type at all. Treating either as a shared theme would
 // manufacture a relationship between unrelated limit-up stocks.
 func IsUsableThemeBlock(block Block) bool {
 	name := strings.TrimSpace(block.Name)
-	if strings.TrimSpace(block.Code) == "" || name == "" || len(block.Stocks) == 0 {
+	if strings.TrimSpace(block.Code) == "" || name == "" || len(block.Stocks) == 0 || IsUncategorizedThemeName(name) {
 		return false
-	}
-	for _, term := range unclassifiedThemeNames {
-		if name == term {
-			return false
-		}
-	}
-	for _, prefix := range unclassifiedThemePrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return false
-		}
 	}
 	for _, stock := range block.Stocks {
 		if strings.TrimSpace(stock.Reason) != "" || strings.TrimSpace(stock.ReasonDetail) != "" {
@@ -151,18 +158,8 @@ func IsUsableThemeBlock(block Block) bool {
 // relationship.
 func IsUsableThemeTab(tab Tab) bool {
 	name := strings.TrimSpace(tab.Name)
-	if name == "" || len(tab.Stocks) == 0 {
+	if name == "" || len(tab.Stocks) == 0 || IsUncategorizedThemeName(name) {
 		return false
-	}
-	for _, term := range unclassifiedThemeNames {
-		if name == term {
-			return false
-		}
-	}
-	for _, prefix := range unclassifiedThemePrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return false
-		}
 	}
 	for _, stock := range tab.Stocks {
 		if strings.TrimSpace(stock.Reason) != "" ||

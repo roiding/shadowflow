@@ -68,3 +68,26 @@ func TestCollectTHSSessionStorageSelection(testingT *testing.T) {
 		})
 	}
 }
+
+func TestCollectAnalyticsAllUsesConfiguredCalendarAndColdDatabase(t *testing.T) {
+	dir := t.TempDir()
+	calendarPath := filepath.Join(dir, "calendar.json")
+	if err := os.WriteFile(calendarPath, []byte(`{"holidays":[],"workdays":[],"valid_through":"2026-12-31"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "main.db")
+	cfg := config.Config{
+		DatabasePath:    dbPath,
+		CalendarPath:    calendarPath,
+		SQLiteReadConns: 2,
+	}
+	if err := collectAnalyticsAll(cfg); err != nil {
+		t.Fatalf("collectAnalyticsAll failed: %v", err)
+	}
+
+	cfgBadCold := cfg
+	cfgBadCold.ColdDatabasePath = filepath.Join(dir, "missing-cold.db")
+	if err := collectAnalyticsAll(cfgBadCold); err == nil {
+		t.Fatal("expected OpenWithCold to fail on missing cold database")
+	}
+}

@@ -74,13 +74,51 @@ func TestRateLimiterReturns429(t *testing.T) {
 	defer closeStore()
 	handler := server.Handler()
 	targets := []int{}
+	var retryAfter string
 	for range 2 {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/trading-days?from=2026-08-01&to=2026-08-02", nil))
 		targets = append(targets, response.Code)
+		if response.Code == http.StatusTooManyRequests {
+			retryAfter = response.Header().Get("Retry-After")
+		}
 	}
 	if targets[0] != http.StatusOK || targets[1] != http.StatusTooManyRequests {
 		t.Fatalf("rate limits: %v", targets)
+	}
+	if retryAfter != "60" {
+		t.Fatalf("Retry-After=%q, want 60 for 1 req/min bucket", retryAfter)
+	}
+}
+
+func TestRateLimiterCapsBucketMapAndRoutesLightweightLimitUpToNormalBucket(t *testing.T) {
+	limiter := newRateLimiter(60)
+	for index := 0; index < maxRateLimiterBuckets+32; index++ {
+		limiter.allow("client-" + string(rune(index+1)))
+	}
+	limiter.mu.Lock()
+	size := len(limiter.buckets)
+	limiter.mu.Unlock()
+	if size > maxRateLimiterBuckets {
+		t.Fatalf("bucket count=%d exceeds cap %d", size, maxRateLimiterBuckets)
+	}
+
+	server, closeStore := newSecurityServer(t, Options{NormalRatePerMinute: 120, ScanRatePerMinute: 1})
+	defer closeStore()
+	handler := server.Handler()
+	// Exhaust the 1-token scan bucket via /limit-up/overview.
+	first := httptest.NewRecorder()
+	handler.ServeHTTP(first, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/overview?as_of=2026-08-03", nil))
+	secondScan := httptest.NewRecorder()
+	handler.ServeHTTP(secondScan, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/overview?as_of=2026-08-03", nil))
+	if secondScan.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected second scan route to hit 429, got %d", secondScan.Code)
+	}
+	// Lightweight limit-up quality must still pass under the normal bucket.
+	light := httptest.NewRecorder()
+	handler.ServeHTTP(light, httptest.NewRequest(http.MethodGet, "/api/v1/limit-up/quality?trade_date=2026-08-03", nil))
+	if light.Code != http.StatusOK {
+		t.Fatalf("lightweight /limit-up/quality throttled by scan bucket: %d %s", light.Code, light.Body.String())
 	}
 }
 

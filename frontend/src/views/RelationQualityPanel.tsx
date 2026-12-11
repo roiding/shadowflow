@@ -16,13 +16,11 @@ import {
   type RelationSyncStatusPayload,
   type RelationSyncRunInfo,
 } from '../api/relations'
+import { formatShanghaiDateTime } from '../utils/format'
 import './relations-quality.css'
 
 function formatMoment(value?: string | null) {
-  if (!value) return '--'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+  return formatShanghaiDateTime(value, { fallbackToRaw: true })
 }
 
 const FRESHNESS_CLASS: Record<RelationFreshnessDisplay, string> = {
@@ -39,10 +37,12 @@ export function RelationQualityPanel({ date }: { date: string }) {
       const envelope = await api.relationSyncStatus(date, signal)
       return { meta: envelope.meta, data: envelope.data }
     },
+    enabled: Boolean(date),
   })
   const changesQuery = useQuery({
     queryKey: relationChangesQueryKey(date),
     queryFn: async ({ signal }) => (await api.relationChanges(date, signal)).meta,
+    enabled: Boolean(date),
   })
   const status = statusQuery.data?.meta as RelationSyncStatusMeta | undefined
   const statusData = statusQuery.data?.data as RelationSyncStatusPayload | undefined

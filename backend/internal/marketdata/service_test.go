@@ -172,6 +172,22 @@ func TestPrepareUpstreamSkipsCoolingPrimary(t *testing.T) {
 	if primary.preparations != 1 {
 		t.Fatalf("cooling primary should not be prepared: %d", primary.preparations)
 	}
+	if err := set.PrepareUpstreamRequests(context.Background(), "boards", 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := set.PrepareUpstreamRequests(context.Background(), "end-of-day", 10, 4); err != nil {
+		t.Fatal(err)
+	}
+	if primary.preparations != 3 {
+		t.Fatalf("kline cooldown must not skip healthy board/end-of-day preparation: %d", primary.preparations)
+	}
+	_, _ = set.Quotes.FetchStockQuotes(context.Background(), []graymarket.StockBoardRelation{{StockCode: "000001"}})
+	if err := set.PrepareUpstreamRequests(context.Background(), "quotes", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if primary.preparations != 3 {
+		t.Fatalf("cooling quote primary should skip quote preparation: %d", primary.preparations)
+	}
 }
 
 func TestInstrumentUnavailableDoesNotCoolProvider(t *testing.T) {

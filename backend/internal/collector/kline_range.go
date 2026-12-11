@@ -67,9 +67,12 @@ func (s *Service) CollectStockKlineRangePatch(ctx context.Context, from, to time
 		date := day.Format("2006-01-02")
 		missing, err := s.store.MissingStockKlineCodes(ctx, date)
 		if err != nil {
-			// Days without an archive (weekends, holidays, pre-history) have
-			// nothing to patch.
-			continue
+			if errors.Is(err, graymarket.ErrNoData) {
+				// Days without an archive (weekends, holidays, pre-history) have
+				// nothing to patch.
+				continue
+			}
+			return report, fmt.Errorf("range patch %s: check missing stock klines: %w", date, err)
 		}
 		if len(missing) == 0 {
 			continue
@@ -140,7 +143,7 @@ func (s *Service) CollectStockKlineRangePatch(ctx context.Context, from, to time
 	}
 	if err := s.PrepareUpstreamRequests(ctx, "stock-kline", len(union), min(8, len(union))); err != nil {
 		run.Status, run.ErrorCode, run.ErrorMessage = repository.RunFailed, "proxy_prewarm_failed", err.Error()
-		return report, finishRange(ctx, s, run, &report, days, dayOrder)
+		return report, finishRange(ctx, s, run, &report, err)
 	}
 	spanDays := int(to.Sub(from).Hours()/24) + 1
 	maxBars := spanDays*48 + 64
@@ -148,7 +151,7 @@ func (s *Service) CollectStockKlineRangePatch(ctx context.Context, from, to time
 		err := fmt.Errorf("range patch span %s..%s exceeds one request budget; split the range",
 			from.Format("2006-01-02"), to.Format("2006-01-02"))
 		run.Status, run.ErrorCode, run.ErrorMessage = repository.RunFailed, "invalid_request", err.Error()
-		return report, finishRange(ctx, s, run, &report, days, dayOrder)
+		return report, finishRange(ctx, s, run, &report, err)
 	}
 	var failedStocks int
 	for code, record := range union {
@@ -176,26 +179,41 @@ func (s *Service) CollectStockKlineRangePatch(ctx context.Context, from, to time
 		}
 	}
 	report.FailedStocks = failedStocks
+	var storageErr error
 	for _, date := range dayOrder {
 		state := days[date]
 		if err := flush(state); err != nil {
-			run.Status, run.ErrorCode, run.ErrorMessage = repository.RunFailed, "storage_error", err.Error()
-			return report, finishRange(ctx, s, run, &report, days, dayOrder)
+			storageErr = errors.Join(storageErr, err)
+			continue
 		}
 		if len(state.pending) > 0 {
 			report.IncompleteDates = append(report.IncompleteDates, date)
 		}
 	}
-	return report, finishRange(ctx, s, run, &report, days, dayOrder)
+	for _, date := range dayOrder {
+		state := days[date]
+		if state.written == 0 && len(state.pending) > 0 {
+			continue
+		}
+		if _, err := s.store.SealArchiveRevision(ctx, date, "kline-range-"+runID+"-"+date); err != nil {
+			if errors.Is(err, repository.ErrArchiveIncomplete) {
+				continue
+			}
+			storageErr = errors.Join(storageErr, fmt.Errorf("range patch %s: seal archive revision: %w", date, err))
+		}
+	}
+	if storageErr != nil {
+		run.Status, run.ErrorCode, run.ErrorMessage = repository.RunFailed, "storage_error", storageErr.Error()
+		return report, finishRange(ctx, s, run, &report, storageErr)
+	}
+	return report, finishRange(ctx, s, run, &report, nil)
 }
 
-// finishRange settles the audit run. Every touched day's manifest was
-// already refreshed inside SaveStockKlines; the per-date revision seal is the
-// daily task's job and is skipped here because the range run spans many dates
-// and a run's revision belongs to a single requested date.
+// finishRange settles the audit run after touched dates have flushed and
+// resealed their per-date archive revisions.
 func finishRange(ctx context.Context, s *Service, run repository.CollectionRun,
-	report *RangePatchReport, days map[string]*dayRangeState, dayOrder []string) error {
-	var combined error
+	report *RangePatchReport, runErr error) error {
+	combined := runErr
 	if combined == nil && report.FailedStocks == 0 && len(report.IncompleteDates) == 0 {
 		run.Status = repository.RunSuccess
 	} else if run.Status == repository.RunRunning {

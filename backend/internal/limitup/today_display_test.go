@@ -47,6 +47,46 @@ func TestAttachTodayDisplayQuotesWithoutQuotesKeepsBaseUnchanged(t *testing.T) {
 	}
 }
 
+func TestAttachTodayDisplayQuotesDoesNotFlagUnrequestedMainlineCandidates(t *testing.T) {
+	now := time.Date(2026, 11, 6, 10, 42, 0, 0, Shanghai())
+	base := TodayNetwork{
+		Candidates: []TodayCandidate{
+			{Code: "000001", Name: "全局TopN", Score: 60},
+		},
+		MainlineCandidates: []TodayMainlineGroup{{
+			Theme: ThemeCluster{Code: "885517", Name: "机器人概念"},
+			Candidates: []TodayCandidate{
+				{Code: "000001", Name: "全局TopN", Score: 55, MainlineRank: 1},
+				{Code: "000099", Name: "组内额外候选", Score: 30, MainlineRank: 2},
+			},
+		}},
+	}
+	quotes := map[string]LiveQuote{
+		"000001": {
+			Code: "000001", Available: true, PreviousClose: 10, HighPrice: 10.4,
+			ChangePct: 0.04, TurnoverRate: 0.03, Turnover: 100_000_000,
+			FetchedAt: now, ListingDate: "20200101",
+		},
+	}
+	attached := AttachTodayDisplayQuotes(base, quotes)
+	if attached.LiveUnavailable {
+		t.Fatalf("all requested Top N quotes succeeded, so LiveUnavailable must be false: %+v", attached)
+	}
+	inTopN := attached.MainlineCandidates[0].Candidates[0]
+	outsideTopN := attached.MainlineCandidates[0].Candidates[1]
+	if !inTopN.LiveAvailable || inTopN.Score != 55 || inTopN.MainlineRank != 1 {
+		t.Fatalf("in-TopN mainline candidate lost quote or group score: %+v", inTopN)
+	}
+	if outsideTopN.LiveAvailable {
+		t.Fatalf("unquoted mainline candidate should stay LiveAvailable=false: %+v", outsideTopN)
+	}
+	for _, flag := range outsideTopN.RiskFlags {
+		if flag == "未取得盘中行情" {
+			t.Fatalf("unrequested mainline candidate outside Top N must not get false quote-failure risk flag: %+v", outsideTopN.RiskFlags)
+		}
+	}
+}
+
 func TestTodayThemeCommonDaysRequiresQualifiedEdgesAndUnion(t *testing.T) {
 	cluster := ThemeCluster{Code: "885517", MemberCount: 2, MemberCodes: []string{"000001", "000002"}}
 	sealDates := map[string]map[string]struct{}{

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowUpRight, AlertTriangle, Network, RotateCcw, X } from 'lucide-react'
 
@@ -14,6 +14,7 @@ import {
   type LinkageQuickTarget,
 } from './linkageNavigation'
 import { formatNumber, formatPercent } from './limitupPresentation'
+import { useModalDialog } from './utils/useModalDialog'
 import './views/linkage.css'
 
 const QUICK_EVENT_LABELS: Record<LinkageEventType, string> = {
@@ -113,57 +114,12 @@ export function LinkageQuickPanel({
     retry: false,
   })
 
-  useEffect(() => {
-    if (!open) return
-    closeButtonRef.current?.focus()
-  }, [open])
-
-  useEffect(() => {
-    if (!open) return
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => {
-      document.body.style.overflow = previousOverflow
-    }
-  }, [open])
-
-  useEffect(() => {
-    if (!open) return
-    const closeOnEscape = (keyboardEvent: KeyboardEvent) => {
-      if (keyboardEvent.key === 'Escape') {
-        keyboardEvent.preventDefault()
-        onClose()
-      }
-    }
-    const keepFocusInside = (keyboardEvent: KeyboardEvent) => {
-      if (keyboardEvent.key !== 'Tab' || !panelRef.current) {
-        return
-      }
-      const focusable = Array.from(
-        panelRef.current.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
-        ),
-      )
-      if (focusable.length === 0) {
-        return
-      }
-      const first = focusable[0]
-      const last = focusable.at(-1)
-      if (!keyboardEvent.shiftKey && document.activeElement === last) {
-        keyboardEvent.preventDefault()
-        first.focus()
-      } else if (keyboardEvent.shiftKey && document.activeElement === first) {
-        keyboardEvent.preventDefault()
-        last?.focus()
-      }
-    }
-    document.addEventListener('keydown', closeOnEscape)
-    document.addEventListener('keydown', keepFocusInside)
-    return () => {
-      document.removeEventListener('keydown', closeOnEscape)
-      document.removeEventListener('keydown', keepFocusInside)
-    }
-  }, [onClose, open])
+  useModalDialog({
+    open,
+    onClose,
+    containerRef: panelRef,
+    initialFocusRef: closeButtonRef,
+  })
 
   if (!open) {
     return null

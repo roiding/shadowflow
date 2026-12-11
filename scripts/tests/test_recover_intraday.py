@@ -79,6 +79,15 @@ class RecoveryTests(unittest.TestCase):
  def test_existing_output_refused(self):
   self.args.output.mkdir()
   with self.assertRaises(ValueError):r.export(self.args)
+ def test_overwrite_stale_report_replaces_zero_byte_file_only(self):
+  self.args.output.write_bytes(b'')
+  self.args.overwrite_stale_report=True
+  report=r.export(self.args)
+  self.assertEqual(report['recoverable_components'],2)
+  non_empty=self.root/'non-empty-report'
+  non_empty.write_bytes(b'{}')
+  self.args.output=non_empty
+  with self.assertRaises(ValueError):r.export(self.args)
  def body(self,**changes):
   data={'code':'BK001','market':90,'klines':['2026-10-22,10,10.5,11,9,1000,10500,20,5,0.5,2']};data.update(changes)
   return json.dumps({'rc':0,'data':data}).encode()

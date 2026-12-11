@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	_ "modernc.org/sqlite"
 

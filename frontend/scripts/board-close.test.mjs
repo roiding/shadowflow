@@ -26,6 +26,29 @@ test('collects every page of a 451-concept baseline', async () => {
   assert.equal(result.at(-1).code, 'BK0450')
 })
 
+test('fetches remaining pages concurrently after page 1 discovers total pages', async () => {
+  let inFlight = 0
+  let maxInFlight = 0
+  let releasePages
+  const barrier = new Promise((resolve) => {
+    releasePages = resolve
+  })
+  const pending = loadCompleteBoardClose('concept', date, async (page) => {
+    if (page === 1) return pageFor(1, 650)
+    inFlight++
+    maxInFlight = Math.max(maxInFlight, inFlight)
+    if (inFlight === 3) releasePages()
+    await barrier
+    inFlight--
+    return pageFor(page, 650)
+  })
+  const result = await pending
+  assert.equal(maxInFlight, 3)
+  assert.equal(result.length, 650)
+  assert.equal(result[0].code, 'BK0000')
+  assert.equal(result.at(-1).code, 'BK0649')
+})
+
 test('empty daily archive remains empty; no earlier date is fetched', async () => {
   let calls = 0
   const result = await loadCompleteBoardClose('concept', date, async () => { calls++; return pageFor(1, 0) })

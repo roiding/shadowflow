@@ -237,6 +237,32 @@ func TestAnalyzeTodayV2UsesPerDayMembershipForHistoryBoost(t *testing.T) {
 	}
 }
 
+func TestScoreTodayV2SortsMainlineCodesByDirectionEvidenceDescending(t *testing.T) {
+	first := ThemeCluster{Code: "885001", Name: "高M无历史", MemberCount: 2, Weight: 0.45, MemberCodes: []string{"000001", "000002"}}
+	second := ThemeCluster{Code: "885002", Name: "次高M强历史", MemberCount: 2, Weight: 0.42, MemberCodes: []string{"000003", "000004"}}
+	sealDates := map[string]map[string]struct{}{
+		"600001": {"2026-11-01": {}, "2026-11-02": {}, "2026-11-03": {}, "2026-11-04": {}, "2026-11-05": {}},
+		"000003": {"2026-11-01": {}, "2026-11-02": {}, "2026-11-03": {}, "2026-11-04": {}, "2026-11-05": {}},
+	}
+	membership := map[string]map[string][]string{
+		"885002": {
+			"2026-11-01": {"600001", "000003"},
+			"2026-11-02": {"600001", "000003"},
+			"2026-11-03": {"600001", "000003"},
+			"2026-11-04": {"600001", "000003"},
+			"2026-11-05": {"600001", "000003"},
+		},
+	}
+	scored := scoreTodayCandidatesV2([]TodayCandidate{{
+		Code:      "600001",
+		Name:      "跨主线股",
+		themeFits: append(evidenceFit(first), evidenceFit(second)...),
+	}}, nil, sealDates, membership, nil)
+	if len(scored) != 1 || len(scored[0].MainlineCodes) != 2 || scored[0].MainlineCodes[0] != "885002" {
+		t.Fatalf("mainline_codes must be sorted by direction E descending: %+v", scored)
+	}
+}
+
 func clusterStrength(mainline []ThemeCluster) float64 {
 	if len(mainline) == 0 {
 		return 0

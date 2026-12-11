@@ -326,7 +326,7 @@ def export(args):
     iso_date(args.to_date)
     if args.from_date > args.to_date:
         raise ValueError("from-date follows to-date")
-    if args.overwrite_stale_report and args.output.is_file() and not any(args.output.iterdir()):
+    if args.overwrite_stale_report and args.output.is_file() and args.output.stat().st_size == 0:
         # Only a previously interrupted, zero-byte report file may be replaced;
         # real recovery bundles are always preserved.
         args.output.unlink()

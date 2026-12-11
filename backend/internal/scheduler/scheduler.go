@@ -220,6 +220,7 @@ func (s *Scheduler) enqueueReplayableJobs(ctx context.Context, now time.Time) {
 	if !s.calendar.IsTradingDay(now) {
 		return
 	}
+	weeklyKlineDay := s.isWeeklyKlineDay(now)
 	plans := []struct {
 		kind string
 		at   string
@@ -231,8 +232,17 @@ func (s *Scheduler) enqueueReplayableJobs(ctx context.Context, now time.Time) {
 		{"end-of-day-events", "16:30"}, {"end-of-day-events", "16:35"}, {"end-of-day-events", "16:40"},
 		{"ths-focus", "16:45"},
 		{"ths-account-data", "16:50"}, {"ths-account-data", "17:10"}, {"ths-account-data", "17:50"},
-		{"weekly-kline", "18:00"},
 	}
+	if weeklyKlineDay {
+		plans = append(plans, struct {
+			kind string
+			at   string
+		}{"weekly-kline", "18:00"})
+	}
+	plans = append(plans, struct {
+		kind string
+		at   string
+	}{"storage-archive", "20:30"})
 	for _, plan := range plans {
 		if !s.kindEnabled(plan.kind) {
 			continue
@@ -255,7 +265,12 @@ func (s *Scheduler) enqueueReplayableJobs(ctx context.Context, now time.Time) {
 			{"proxy-prewarm-boards", "09:26"},
 			{"proxy-prewarm-boards", "12:56"},
 			{"proxy-prewarm-end-of-day", "16:25"},
-			{"proxy-prewarm-stock-kline", "17:55"},
+		}
+		if weeklyKlineDay {
+			prewarmPlans = append(prewarmPlans, struct {
+				kind  string
+				clock string
+			}{"proxy-prewarm-stock-kline", "17:55"})
 		}
 		for _, prewarmPlan := range prewarmPlans {
 			if !s.kindEnabled(prewarmPlan.kind) {
@@ -293,8 +308,8 @@ func (s *Scheduler) check(ctx context.Context, current time.Time) {
 	s.startThsAccountData(ctx, current)
 	s.startStorageArchive(ctx, current)
 	s.checkPrewarm(ctx, current)
-	kind := jobKind(current)
-	if kind == "ths-account-data" {
+	kind := s.jobKind(current)
+	if kind == "ths-focus" || kind == "ths-account-data" || kind == "storage-archive" {
 		return
 	}
 	if kind == "" || kind != "cleanup" && kind != "maintenance" && kind != "relations" && !s.calendar.IsTradingDay(current) {
@@ -330,7 +345,7 @@ func (s *Scheduler) startEvents(ctx context.Context, current time.Time) {
 // startStorageArchive runs verified hot-to-cold archival after the post-close
 // collection window. The Python archiver owns copy/verify/commit/delete.
 func (s *Scheduler) startStorageArchive(ctx context.Context, current time.Time) {
-	if current.Hour() != 20 || current.Minute() != 30 || !s.calendar.IsTradingDay(current) {
+	if current.Hour() != 20 || current.Minute() != 30 || !s.calendar.IsTradingDay(current) || !s.kindEnabled("storage-archive") {
 		return
 	}
 	s.startJob(ctx, "storage-archive", current, current.Format("2006-01-02"))
@@ -381,7 +396,7 @@ func (scheduler *Scheduler) checkPrewarm(ctx context.Context, current time.Time)
 	if prewarmKind != "proxy-prewarm-relations" && !scheduler.calendar.IsTradingDay(current) {
 		return
 	}
-	if prewarmKind == "proxy-prewarm-stock-kline" && current.Weekday() != time.Friday {
+	if prewarmKind == "proxy-prewarm-stock-kline" && !scheduler.isWeeklyKlineDay(current) {
 		return
 	}
 	if prewarmKind == "" || !scheduler.kindEnabled(prewarmKind) {
@@ -401,6 +416,11 @@ type storageArchiver interface {
 func (s *Scheduler) kindEnabled(kind string) bool {
 	if _, disabled := s.options.DisabledKinds[kind]; disabled {
 		return false
+	}
+	if kind == "end-of-day-industry" || kind == "end-of-day-concept" || kind == "end-of-day-stock" {
+		if _, disabled := s.options.DisabledKinds["end-of-day"]; disabled {
+			return false
+		}
 	}
 	if kind == "end-of-day-events" || kind == "ths-focus" || kind == "ths-account-data" {
 		if !s.options.LimitUpArchiveEnabled {
@@ -892,63 +912,66 @@ func (s *Scheduler) recoverLatestEvents(ctx context.Context, current time.Time) 
 
 func (s *Scheduler) recoverArchive(ctx context.Context, tradeDate string, current time.Time) error {
 	var combined error
-	if progress, ok := s.collector.(endOfDayProgressCollector); ok {
-		if err := progress.RecoverEndOfDayProgress(ctx, parseShanghaiTime(tradeDate, "16:30", current)); err != nil {
-			combined = errors.Join(combined, fmt.Errorf("recover funding archive: %w", err))
-		}
-	} else if part, ok := s.collector.(archivePartCollector); ok {
-		for _, rankType := range []graymarket.RankType{graymarket.RankIndustry, graymarket.RankConcept, graymarket.RankStock} {
-			if !s.kindEnabled(endOfDayPartKind(rankType)) {
-				continue
+	allPartsEnabled := s.kindEnabled("end-of-day") &&
+		s.kindEnabled("end-of-day-industry") &&
+		s.kindEnabled("end-of-day-concept") &&
+		s.kindEnabled("end-of-day-stock")
+	if s.kindEnabled("end-of-day") {
+		if progress, ok := s.collector.(endOfDayProgressCollector); ok && allPartsEnabled {
+			if err := progress.RecoverEndOfDayProgress(ctx, parseShanghaiTime(tradeDate, "16:30", current)); err != nil {
+				combined = errors.Join(combined, fmt.Errorf("recover funding archive: %w", err))
 			}
-			exists, err := part.HasEndOfDayPart(ctx, tradeDate, rankType)
+		} else if part, ok := s.collector.(archivePartCollector); ok {
+			for _, rankType := range []graymarket.RankType{graymarket.RankIndustry, graymarket.RankConcept, graymarket.RankStock} {
+				if !s.kindEnabled(endOfDayPartKind(rankType)) {
+					continue
+				}
+				exists, err := part.HasEndOfDayPart(ctx, tradeDate, rankType)
+				if err != nil {
+					combined = errors.Join(combined, fmt.Errorf("check %s archive: %w", rankType, err))
+					continue
+				}
+				if exists {
+					s.logger.Info("startup archive part already available; skipping", "trade_date", tradeDate, "rank_type", rankType)
+					continue
+				}
+				if err := part.CollectEndOfDayPart(ctx, parseShanghaiTime(tradeDate, "16:30", current), rankType); err != nil {
+					// The other archive parts are independently retryable.
+					combined = errors.Join(combined, fmt.Errorf("recover %s archive: %w", rankType, err))
+				}
+			}
+		} else {
+			exists, err := s.collector.HasEndOfDayArchive(ctx, tradeDate)
 			if err != nil {
-				combined = errors.Join(combined, fmt.Errorf("check %s archive: %w", rankType, err))
-				continue
-			}
-			if exists {
-				s.logger.Info("startup archive part already available; skipping", "trade_date", tradeDate, "rank_type", rankType)
-				continue
-			}
-			if err := part.CollectEndOfDayPart(ctx, parseShanghaiTime(tradeDate, "16:30", current), rankType); err != nil {
-				// The other archive parts are independently retryable.
-				combined = errors.Join(combined, fmt.Errorf("recover %s archive: %w", rankType, err))
-			}
-		}
-	} else {
-		exists, err := s.collector.HasEndOfDayArchive(ctx, tradeDate)
-		if err != nil {
-			combined = errors.Join(combined, err)
-		}
-		if err == nil && !exists {
-			if err := s.collector.CollectEndOfDay(ctx, parseShanghaiTime(tradeDate, "16:30", current)); err != nil {
 				combined = errors.Join(combined, err)
 			}
-		}
-	}
-	klineExists, klineErr := s.collector.HasStockKlineArchive(ctx, tradeDate)
-	if klineErr != nil {
-		return errors.Join(combined, klineErr)
-	}
-	if !klineExists && s.kindEnabled("stock-kline") {
-		// K-lines depend on the complete money archive. Do not launch them
-		// after a failed part and create a misleading second failure.
-		endExists, endErr := s.collector.HasEndOfDayArchive(ctx, tradeDate)
-		if endErr != nil {
-			return errors.Join(combined, endErr)
-		}
-		if !endExists {
-			return errors.Join(combined, fmt.Errorf("%w: end-of-day archive for %s", errDependencyUnavailable, tradeDate))
-		}
-		if err := s.collector.CollectStockKlines(ctx, parseShanghaiTime(tradeDate, "16:15", current)); err != nil {
-			return errors.Join(combined, err)
+			if err == nil && !exists {
+				if err := s.collector.CollectEndOfDay(ctx, parseShanghaiTime(tradeDate, "16:30", current)); err != nil {
+					combined = errors.Join(combined, err)
+				}
+			}
 		}
 	}
 	if combined != nil {
 		return combined
 	}
-	if err := s.collector.FinalizeArchive(ctx, tradeDate); err != nil {
-		return err
+	if allPartsEnabled {
+		if err := s.collector.FinalizeArchive(ctx, tradeDate); err != nil {
+			return err
+		}
+	} else {
+		endExists, err := s.collector.HasEndOfDayArchive(ctx, tradeDate)
+		if err != nil {
+			return err
+		}
+		if endExists {
+			if err := s.collector.FinalizeArchive(ctx, tradeDate); err != nil {
+				return err
+			}
+		}
+	}
+	if !s.kindEnabled("cleanup") {
+		return nil
 	}
 	return s.collector.CleanupArchivedIntraday(ctx, current.Format("2006-01-02"))
 }
@@ -1016,7 +1039,26 @@ func jobLane(kind string) string {
 	}
 }
 
+func (s *Scheduler) isWeeklyKlineDay(day time.Time) bool {
+	if s == nil || s.calendar == nil {
+		return day.Weekday() == time.Friday
+	}
+	if !s.calendar.IsTradingDay(day) {
+		return false
+	}
+	for next := day.AddDate(0, 0, 1); next.Weekday() != time.Monday; next = next.AddDate(0, 0, 1) {
+		if s.calendar.IsTradingDay(next) {
+			return false
+		}
+	}
+	return true
+}
+
 func jobKind(current time.Time) string {
+	return (*Scheduler)(nil).jobKind(current)
+}
+
+func (s *Scheduler) jobKind(current time.Time) string {
 	switch {
 	case isTradingMinute(current):
 		return "minute"
@@ -1027,7 +1069,7 @@ func jobKind(current time.Time) string {
 	case current.Hour() == 16 && current.Minute() == 50,
 		current.Hour() == 17 && (current.Minute() == 10 || current.Minute() == 50):
 		return "ths-account-data"
-	case current.Weekday() == time.Friday && current.Hour() == 18 && current.Minute() == 0:
+	case current.Hour() == 18 && current.Minute() == 0 && s.isWeeklyKlineDay(current):
 		return "weekly-kline"
 	case current.Hour() == 9 && current.Minute() == 0:
 		return "cleanup"

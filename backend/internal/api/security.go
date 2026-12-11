@@ -3,12 +3,15 @@ package api
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"math"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxRateLimiterBuckets = 4096
 
 func bearerMiddleware(token string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -68,11 +71,11 @@ func newRateLimiter(perMinute int) *rateLimiter {
 	}
 }
 
-func (l *rateLimiter) allow(key string) bool {
+func (l *rateLimiter) allow(key string) (bool, int) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if now.Sub(l.lastGC) > time.Minute {
+	if now.Sub(l.lastGC) > time.Minute || len(l.buckets) >= maxRateLimiterBuckets {
 		for id, bucket := range l.buckets {
 			if now.Sub(bucket.lastFill) > 10*time.Minute {
 				delete(l.buckets, id)
@@ -82,6 +85,20 @@ func (l *rateLimiter) allow(key string) bool {
 	}
 	bucket := l.buckets[key]
 	if bucket == nil {
+		for len(l.buckets) >= maxRateLimiterBuckets {
+			var oldestKey string
+			var oldestTime time.Time
+			for id, item := range l.buckets {
+				if oldestKey == "" || item.lastFill.Before(oldestTime) {
+					oldestKey = id
+					oldestTime = item.lastFill
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(l.buckets, oldestKey)
+		}
 		bucket = &clientBucket{tokens: l.burst, lastFill: now}
 		l.buckets[key] = bucket
 	}
@@ -91,10 +108,17 @@ func (l *rateLimiter) allow(key string) bool {
 	}
 	bucket.lastFill = now
 	if bucket.tokens < 1 {
-		return false
+		retryAfter := 1
+		if l.limit > 0 {
+			needed := 1.0 - bucket.tokens
+			if wait := int(math.Ceil(needed / l.limit)); wait > retryAfter {
+				retryAfter = wait
+			}
+		}
+		return false, retryAfter
 	}
 	bucket.tokens--
-	return true
+	return true, 0
 }
 
 func clientIP(r *http.Request) string {

@@ -223,6 +223,42 @@ func TestScanDoesNotTreatUnavailableFundingOrRankAsZero(t *testing.T) {
 	}
 }
 
+func TestScanMarksControlCoefficientUnavailableOnZeroTurnover(t *testing.T) {
+	date := "2026-08-14"
+	source := &fakeSource{
+		dates: []string{date},
+		records: map[string][]graymarket.RankRecord{
+			date: {
+				{
+					TradeDate: date, RankType: graymarket.RankIndustry, Market: 90, Code: "BK001",
+					Name: "行业忽略", Rank: 1, QuoteAvailable: true, MoneyAvailable: true, Turnover: 100,
+				},
+				{
+					TradeDate: date, RankType: graymarket.RankConcept, Market: 90, Code: "BK-ZERO-TURNOVER",
+					Name: "零成交额", Rank: 1, QuoteAvailable: true, MoneyAvailable: true, Turnover: 0,
+				},
+			},
+		},
+	}
+	request := ScanRequest{
+		AsOf: date, ConsecutiveDays: 1,
+		ConceptMatch: MatchAll,
+		ConceptConditions: []Condition{
+			{Field: FieldControlCoefficient, Operator: OperatorGTE, Value: 0},
+		},
+		StockMatch: MatchAll,
+		StockScope: StockScope{MainBoardOnly: false, ExcludeST: false},
+	}
+	result, err := New(source).ScanWith(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Concepts) != 0 || len(result.Rejections) != 1 ||
+		result.Rejections[0].Evaluation == nil || result.Rejections[0].Evaluation.Conditions[0].Available {
+		t.Fatalf("zero turnover must mark control_coefficient unavailable: %+v", result)
+	}
+}
+
 func TestScanWithRejectsInvalidDynamicRequest(t *testing.T) {
 	max := 1.0
 	tests := []ScanRequest{

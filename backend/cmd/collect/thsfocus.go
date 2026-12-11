@@ -26,7 +26,7 @@ func collectThsFocus(cfg config.Config, date, scope string) error {
 	defer cancel()
 	client := &http.Client{Timeout: 20 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	store, err := sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 	if err != nil {
 		return err
 	}
@@ -71,17 +71,13 @@ func collectThsFocusRange(cfg config.Config, from, to, scope string) error {
 	if toDate.Sub(fromDate) > 366*24*time.Hour {
 		return fmt.Errorf("THS focus backfill range must be within 366 days")
 	}
-	calendarPath := os.Getenv("SHADOWFLOW_CALENDAR_PATH")
-	if calendarPath == "" {
-		calendarPath = "./config/trading_calendar.json"
-	}
-	calendar, err := tradingcalendar.LoadRequired(calendarPath)
+	calendar, err := tradingcalendar.LoadRequired(cfg.CalendarPath)
 	if err != nil {
 		return err
 	}
 	client := &http.Client{Timeout: 20 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	store, err := sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 	if err != nil {
 		return err
 	}

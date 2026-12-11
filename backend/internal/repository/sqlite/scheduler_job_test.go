@@ -60,53 +60,6 @@ func TestScheduledJobClaimIsAtomicAndRetries(t *testing.T) {
 	}
 }
 
-func TestSumJobAttemptsCoversEveryJobKeyOfADate(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	ctx := context.Background()
-	now := time.Now().UTC().Truncate(time.Second)
-	legacy := scheduler.ScheduledJob{JobKey: "2026-09-07T07:30:relations:2026-09-07", Kind: "relations",
-		TradeDate: "2026-09-07", PlannedAt: now, MaxAttempts: 3}
-	current := scheduler.ScheduledJob{JobKey: "2026-09-07T08:00:relations:2026-09-07", Kind: "relations",
-		TradeDate: "2026-09-07", PlannedAt: now, MaxAttempts: 2}
-	otherKind := scheduler.ScheduledJob{JobKey: "2026-09-07T07:00:minute:2026-09-07", Kind: "minute",
-		TradeDate: "2026-09-07", PlannedAt: now, MaxAttempts: 2}
-	otherDate := scheduler.ScheduledJob{JobKey: "2026-09-08T08:00:relations:2026-09-08", Kind: "relations",
-		TradeDate: "2026-09-08", PlannedAt: now, MaxAttempts: 2}
-	for _, job := range []scheduler.ScheduledJob{legacy, current, otherKind, otherDate} {
-		if err := store.EnsureScheduledJob(ctx, job); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok, err := store.ClaimScheduledJob(ctx, job, "owner", now, now.Add(time.Minute)); err != nil || !ok {
-			t.Fatalf("claim %s: ok=%v err=%v", job.JobKey, ok, err)
-		}
-	}
-	total, err := store.SumJobAttempts(ctx, "relations", "2026-09-07")
-	if err != nil || total != 2 {
-		t.Fatalf("sum must include every relations job key of the date only: total=%d err=%v", total, err)
-	}
-	if _, ok, err := store.ClaimScheduledJob(ctx, legacy, "owner-2", now.Add(2*time.Minute), now.Add(3*time.Minute)); err != nil || !ok {
-		t.Fatalf("claim second legacy attempt: ok=%v err=%v", ok, err)
-	}
-	if _, ok, err := store.ClaimScheduledJob(ctx, current, "owner-2", now.Add(2*time.Minute), now.Add(3*time.Minute)); err != nil || !ok {
-		t.Fatalf("claim second new-key attempt: ok=%v err=%v", ok, err)
-	}
-	total, err = store.SumJobAttempts(ctx, "relations", "2026-09-07")
-	if err != nil || total != 4 {
-		t.Fatalf("four claimed relation attempts must be represented exactly once: total=%d err=%v", total, err)
-	}
-	if _, ok, err := store.ClaimScheduledJob(ctx, legacy, "owner-3", now.Add(4*time.Minute), now.Add(5*time.Minute)); err != nil || !ok {
-		t.Fatalf("third legacy claim should be valid before its own per-job cap: ok=%v err=%v", ok, err)
-	}
-	total, err = store.SumJobAttempts(ctx, "relations", "2026-09-07")
-	if err != nil || total != 5 {
-		t.Fatalf("fifth claimed relation attempt must be visible to the shared budget: total=%d err=%v", total, err)
-	}
-}
-
 func TestExpiredLeaseBecomesQueued(t *testing.T) {
 	store, err := Open(":memory:")
 	if err != nil {

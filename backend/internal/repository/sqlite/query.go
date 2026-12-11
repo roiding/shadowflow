@@ -540,7 +540,7 @@ func (s *Store) HasStockMoneyArchive(ctx context.Context, tradeDate string) (boo
 	err := s.readDB().QueryRowContext(ctx, `SELECT EXISTS(
 SELECT 1 FROM stock_archive_quality
 WHERE trade_date=? AND daily_close_rows=expected_stocks
-AND money_rows=expected_kline_stocks*expected_points)`, tradeDate).Scan(&exists)
+AND money_rows=(CASE WHEN expected_kline_stocks>0 THEN expected_kline_stocks ELSE expected_stocks END)*expected_points)`, tradeDate).Scan(&exists)
 	return exists == 1, err
 }
 
@@ -552,16 +552,19 @@ AND kline_rows=expected_kline_stocks*expected_points)`, tradeDate).Scan(&exists)
 }
 
 func (s *Store) MissingStockKlineCodes(ctx context.Context, tradeDate string) ([]string, error) {
-	var expectedStocks, expectedPoints, closeStocks int
-	err := s.readDB().QueryRowContext(ctx, `SELECT expected_kline_stocks,expected_points,
+	var expectedStocks, expectedPoints, dailyKlineRows, closeStocks int
+	err := s.readDB().QueryRowContext(ctx, `SELECT expected_kline_stocks,expected_points,daily_kline_rows,
 (SELECT count(*) FROM rank_snapshot WHERE trade_date=? AND snapshot_kind='daily_close' AND rank_type='stock' AND quote_available=1
 	AND NOT (market=0 AND code LIKE '92%'))
-FROM stock_archive_quality WHERE trade_date=?`, tradeDate, tradeDate).Scan(&expectedStocks, &expectedPoints, &closeStocks)
+FROM stock_archive_quality WHERE trade_date=?`, tradeDate, tradeDate).Scan(&expectedStocks, &expectedPoints, &dailyKlineRows, &closeStocks)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: stock archive is unavailable for %s", graymarket.ErrNoData, tradeDate)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if dailyKlineRows == 0 && closeStocks == 0 {
+		return []string{}, nil
 	}
 	if expectedPoints != 48 || closeStocks != expectedStocks {
 		return nil, fmt.Errorf("inconsistent stock archive quality for %s: expected_stocks=%d close_stocks=%d expected_points=%d", tradeDate, expectedStocks, closeStocks, expectedPoints)

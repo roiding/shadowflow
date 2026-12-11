@@ -398,3 +398,50 @@ func timePointer(value time.Time) *time.Time {
 func fixedInt(value int) *int {
 	return &value
 }
+
+func TestThemeMainlineMixedFallbackDoesNotBypassConcentrationPenalty(t *testing.T) {
+	asOf := time.Date(2026, 11, 11, 14, 0, 0, 0, Shanghai())
+	pureTag := ThemeTag{Code: "885001", Name: "纯THS方向", Source: ThemeSourceTHS, Occurrences: 3}
+	mixedTHSTag := ThemeTag{Code: "885002", Name: "CPO概念", Source: ThemeSourceTHS, Occurrences: 3}
+	mixedEMTag := ThemeTag{Code: "885002", Name: "CPO概念", Source: ThemeSourceEastmoneyConcept, Occurrences: 1}
+
+	profiles := map[string]ThemeStockProfile{
+		"000001": {Code: "000001", Tags: []ThemeTag{pureTag}},
+		"000002": {Code: "000002", Tags: []ThemeTag{pureTag}},
+		"000003": {Code: "000003", Tags: []ThemeTag{pureTag}},
+		"000004": {Code: "000004", Tags: []ThemeTag{mixedTHSTag}},
+		"000005": {Code: "000005", Tags: []ThemeTag{mixedTHSTag}},
+		"688498": {Code: "688498", Tags: []ThemeTag{mixedEMTag}},
+	}
+	members := []TodayMember{
+		{Code: "000001", LastLimitAt: &asOf},
+		{Code: "000002", LastLimitAt: &asOf},
+		{Code: "000003", LastLimitAt: &asOf},
+		{Code: "000004", LastLimitAt: &asOf},
+		{Code: "000005", LastLimitAt: &asOf},
+		{Code: "688498", LastLimitAt: &asOf},
+	}
+	universe := ThemeUniverse{
+		THS: ThemeUniverseScope{
+			Size:            100,
+			ThemeMembership: map[string]int{"885001": 25, "885002": 25},
+		},
+		SealedTHS: fixedInt(5),
+	}
+	mainline := ComputeThemeMainline(members, profiles, asOf, nil, nil, universe)
+	if len(mainline) != 2 {
+		t.Fatalf("expected 2 mainlines, got %+v", mainline)
+	}
+	byCode := map[string]ThemeCluster{}
+	for _, cluster := range mainline {
+		byCode[cluster.Code] = cluster
+	}
+	pure := byCode["885001"]
+	mixed := byCode["885002"]
+	if !mixed.ConcentrationAvailable || mixed.Concentration == nil {
+		t.Fatalf("mixed cluster on THS theme must evaluate concentration against THS universe: %+v", mixed)
+	}
+	if mixed.Weight > pure.Weight+1e-9 {
+		t.Fatalf("mixed fallback theme (%v) outscored equivalent pure THS theme (%v)", mixed.Weight, pure.Weight)
+	}
+}

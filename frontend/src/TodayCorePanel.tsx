@@ -31,6 +31,8 @@ import {
   paginateRecords,
 } from './limitupPresentation'
 import { linkageQueryErrorMessage } from './linkageNavigation'
+import { formatMoney, formatShanghaiDateTime, getShanghaiDateString } from './utils/format'
+import { useModalDialog } from './utils/useModalDialog'
 import './views/linkage.css'
 
 const CORE_TOP_OPTIONS = [3, 5, 8, 10] as const
@@ -40,19 +42,7 @@ const CORE_CANDIDATE_OPTIONS = [10, 20, 30, 50] as const
 const CORE_LINK_PAGE_SIZE = 8
 
 function formatSnapshotTime(value: string | undefined): string {
-  if (!value) return '--'
-  const parsed = new Date(value)
-  if (Number.isNaN(parsed.getTime())) return value
-  return parsed.toLocaleString('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  })
+  return formatShanghaiDateTime(value, { fallbackToRaw: true })
 }
 
 function shanghaiDarkMoneyRequest(
@@ -74,15 +64,7 @@ function shanghaiDarkMoneyRequest(
   const part = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((item) => item.type === type)?.value ?? ''
   const tradeDate = `${part('year')}-${part('month')}-${part('day')}`
-  const todayParts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(now)
-  const todayPart = (type: Intl.DateTimeFormatPartTypes) =>
-    todayParts.find((item) => item.type === type)?.value ?? ''
-  const today = `${todayPart('year')}-${todayPart('month')}-${todayPart('day')}`
+  const today = getShanghaiDateString(now)
   if (!tradeDate || tradeDate > today) return null
   const minuteOfDay = Number(part('hour')) * 60 + Number(part('minute'))
   let bucketMinute = -1
@@ -105,14 +87,6 @@ function shanghaiDarkMoneyRequest(
 function formatSignedPercentPoint(value: number | null | undefined, fractionDigits = 2): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '--'
   return `${value > 0 ? '+' : ''}${value.toFixed(fractionDigits)}%`
-}
-
-function formatMoney(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '--'
-  const absolute = Math.abs(value)
-  if (absolute >= 100_000_000) return `${(value / 100_000_000).toFixed(2)}亿`
-  if (absolute >= 10_000) return `${(value / 10_000).toFixed(0)}万`
-  return value.toFixed(0)
 }
 
 function quoteStatusLabel(
@@ -840,50 +814,13 @@ export function TodayCorePanel({
   const panelRef = useRef<HTMLElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
 
-  useEffect(() => {
-    closeRef.current?.focus()
-  }, [])
-
-  useEffect(() => {
-    if (!panelRef.current) return
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        onClose()
-      }
-    }
-    const keepFocusInside = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab' || !panelRef.current) return
-      const focusable = Array.from(
-        panelRef.current.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), select:not(:disabled), summary, a[href], [tabindex]:not([tabindex="-1"])',
-        ),
-      )
-      if (focusable.length === 0) return
-      const first = focusable[0]
-      const last = focusable.at(-1)
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault()
-        first.focus()
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault()
-        last?.focus()
-      }
-    }
-    document.addEventListener('keydown', closeOnEscape)
-    document.addEventListener('keydown', keepFocusInside)
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => {
-      document.removeEventListener('keydown', closeOnEscape)
-      document.removeEventListener('keydown', keepFocusInside)
-      document.body.style.overflow = previousOverflow
-    }
-  }, [onClose])
-
-  useEffect(() => () => {
-    window.requestAnimationFrame(() => returnFocusRef?.current?.focus())
-  }, [returnFocusRef])
+  useModalDialog({
+    open: true,
+    onClose,
+    containerRef: panelRef,
+    initialFocusRef: closeRef,
+    returnFocusRef,
+  })
 
   const queryParams: LimitUpTodayQuery = {
     days: lookbackDays,

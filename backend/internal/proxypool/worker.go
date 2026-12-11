@@ -105,6 +105,7 @@ func (worker *Worker) Get(ctx context.Context, rawURL string, excluded map[strin
 		return Lease{}, fmt.Errorf("acquire proxy lease: %w", err)
 	}
 	manager.mu.Lock()
+	manager.pruneExpiredLeasesLocked(manager.now())
 	for _, item := range delivered.Items {
 		if safeIdentifier(item.LeaseID) {
 			manager.leases[item.LeaseID] = leaseSummary{protocol: item.Connection.Transport, deadline: item.LeaseExpiresAt, scope: scope}
@@ -133,6 +134,7 @@ func (worker *Worker) Get(ctx context.Context, rawURL string, excluded map[strin
 		return Lease{}, err
 	}
 	manager.mu.Lock()
+	manager.pruneExpiredLeasesLocked(manager.now())
 	manager.leases[lease.ID] = leaseSummary{protocol: lease.Proxy.Protocol, deadline: lease.ExpiresAt, scope: scope}
 	manager.status.LeaseAcquires++
 	manager.status.Requests++
@@ -264,6 +266,7 @@ func (worker *Worker) Replenish(ctx context.Context, rawURL string) error {
 	manager := worker.manager
 	now := manager.now()
 	manager.mu.Lock()
+	manager.pruneExpiredLeasesLocked(now)
 	count := 1
 	if worker.receipt != nil {
 		count = worker.receipt.status.Requested

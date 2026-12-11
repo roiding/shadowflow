@@ -89,13 +89,13 @@ WHERE run_id=? AND trade_date=? AND rank_type=? GROUP BY market,code`, runID, sn
 }
 
 func replaceArchiveClose(ctx context.Context, tx *sql.Tx, runID string, snapshot graymarket.RankSnapshot, records []graymarket.RankRecord) error {
-	for _, query := range []string{
+	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM rank_snapshot WHERE trade_date=? AND snapshot_kind='daily_close' AND rank_type=?`,
-		`DELETE FROM raw_response WHERE date(snapshot_at,'+8 hours')=? AND snapshot_kind='daily_close' AND rank_type=?`,
-	} {
-		if _, err := tx.ExecContext(ctx, query, snapshot.TradeDate, string(snapshot.RankType)); err != nil {
-			return err
-		}
+		snapshot.TradeDate, string(snapshot.RankType)); err != nil {
+		return err
+	}
+	if err := deleteRawResponseDay(ctx, tx, snapshot.TradeDate, graymarket.SnapshotDailyClose, snapshot.RankType); err != nil {
+		return err
 	}
 	if err := insertRecords(ctx, tx, "rank_snapshot", runID, snapshot.TradeDate, string(graymarket.SnapshotDailyClose), records); err != nil {
 		return err

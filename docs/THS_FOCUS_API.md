@@ -155,7 +155,7 @@ Web普通行情已接入：批量报价用于实时展示，5分钟用于归档�
 
 | 环境变量 | 默认 | 用途 |
 | --- | --- | --- |
-| `SHADOWFLOW_THS_AUTO_LOGIN` | `true` | 账号数据请求失效后自动登录；要求凭据与无头浏览器配置齐全 |
+| `SHADOWFLOW_THS_AUTO_LOGIN` | Go `false` / Compose `true` | 账号数据请求失效后自动登录；直接运行 Go 程序默认 `false`，`compose.yaml` 默认 `true`，要求凭据与无头浏览器配置齐全 |
 | `SHADOWFLOW_THS_USERNAME` / `SHADOWFLOW_THS_PASSWORD` | 空 | compose 环境变量凭据（`docker inspect` 可见，部署方接受此取舍）；与凭据文件二选一 |
 | `SHADOWFLOW_THS_CREDENTIALS_FILE` | 空 | 私有JSON文件，字段`username/password`（开发模式） |
 | `SHADOWFLOW_THS_SESSION_FILE` | 空 | 私有持久会话文件；设置后优先使用文件，不设置时入库 |
@@ -172,9 +172,9 @@ SHADOWFLOW_THS_AUTO_LOGIN=true go run ./cmd/collect -task ths-auth-status
 SHADOWFLOW_THS_AUTO_LOGIN=true go run ./cmd/collect -task ths-account-data -date 2026-11-06 -codes 33:002578,17:603381
 ```
 
-线上部署不再需要挂载凭据或会话文件：凭据由 compose 环境变量提供，登录态保存在 `/data/shadowflow.db` 中并跨进程共享。每日盘后调度：`end-of-day-events`（涨停事件）在 `16:30/16:35/16:40`，同花顺题材补充 `ths-focus` 在 `16:45`，受限账号数据 `ths-account-data` 在 `16:50/17:10/17:50` 自动按当日涨停名单分批（每批≤20只）采集入库；个股五分钟 K 从 `17:00` 起，排在上述同花顺任务之后。不要把真实密码放进 Git 或聊天记录；compose 环境变量的可见范围由部署方自行评估。
+线上部署不再需要挂载凭据或会话文件：凭据由 compose 环境变量提供，登录态保存在 `/data/shadowflow.db` 中并跨进程共享。每日盘后调度：`end-of-day-events`（涨停事件）在 `16:30/16:35/16:40`，同花顺题材补充 `ths-focus` 在 `16:45`，受限账号数据 `ths-account-data` 在 `16:50/17:10/17:50` 自动按当日涨停名单分批（每批≤20只）采集入库；日常调度不再执行逐日 `17:00` 个股五分钟 K，而是改为每周最后一个交易日 `18:00` 执行 `weekly-kline`（排在同花顺盘后任务之后）。不要把真实密码放进 Git 或聊天记录；compose 环境变量的可见范围由部署方自行评估。
 
-账号调度只在服务实际接入账号数据源后启用，并继续尊重事件开关、`ths-account-data`及父级`end-of-day`的禁用配置。未配置凭据/浏览器或未开启自动登录时，不排队也不领取旧账号任务，公开事件归档仍可独立运行。上表的自动登录默认值指Compose配置；直接运行Go程序时默认`false`。
+账号调度只在服务实际接入账号数据源后启用，并继续尊重事件开关（`SHADOWFLOW_LIMIT_UP_ARCHIVE_ENABLED`：Go 默认 `false`，`compose.yaml` 默认 `true`）、`ths-account-data` 及父级 `end-of-day` 的禁用配置。未配置凭据/浏览器或未开启自动登录时，不排队也不领取旧账号任务，公开事件归档仍可独立运行。
 
 ## 本次验收与运行状态
 

@@ -127,17 +127,6 @@ type ThsAccountSaveStore interface {
 	SaveThsAccountData(ctx context.Context, tradeDate, identity, payload string, fetchedAt time.Time) error
 }
 
-// StoreThsAccountResponse splits a raw thsdataq batch response into per-stock
-// rows and archives them, so manual CLI runs and the scheduled lane persist
-// the same shape.
-func StoreThsAccountResponse(ctx context.Context, store ThsAccountSaveStore, tradeDate string, payload json.RawMessage, fetchedAt time.Time) error {
-	records, err := thsdataq.ParseStoredResponse(payload, tradeDate)
-	if err != nil {
-		return err
-	}
-	return storeThsAccountRecords(ctx, store, records, fetchedAt)
-}
-
 func StoreThsAccountBatch(ctx context.Context, store ThsAccountSaveStore, tradeDate string, identities []string, payload json.RawMessage, fetchedAt time.Time) error {
 	records, err := thsdataq.ParseResponse(payload, tradeDate, identities)
 	if err != nil {

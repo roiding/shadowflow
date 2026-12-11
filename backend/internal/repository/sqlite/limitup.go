@@ -101,7 +101,7 @@ func (store *Store) HasLimitUpDay(ctx context.Context, tradeDate, scope string) 
 		return false, fmt.Errorf("%w: invalid archive date or scope", limitup.ErrInvalid)
 	}
 	var exists bool
-	err = store.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM limit_up_day WHERE source=? AND scope=? AND trade_date=?)`,
+	err = store.readDB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM limit_up_day WHERE source=? AND scope=? AND trade_date=?)`,
 		limitup.SourceTHS, scope, tradeDate).Scan(&exists)
 	return exists, err
 }
@@ -115,7 +115,7 @@ func (store *Store) LatestLimitUpDay(ctx context.Context, beforeDate, scope stri
 		return "", fmt.Errorf("%w: invalid archive date or scope", limitup.ErrInvalid)
 	}
 	var latest string
-	err = store.reader.QueryRowContext(ctx, `SELECT coalesce(max(trade_date),'') FROM limit_up_day
+	err = store.readDB().QueryRowContext(ctx, `SELECT coalesce(max(trade_date),'') FROM limit_up_day
 WHERE source=? AND scope=? AND trade_date<?`, limitup.SourceTHS, scope, beforeDate).Scan(&latest)
 	return latest, err
 }
@@ -126,7 +126,7 @@ func (store *Store) LimitUpArchiveQuality(ctx context.Context, tradeDate, scope 
 	if err != nil || parsed.Format("2006-01-02") != tradeDate || !limitup.ValidScope(scope) {
 		return quality, fmt.Errorf("%w: invalid archive date or scope", limitup.ErrInvalid)
 	}
-	transaction, err := store.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	transaction, err := store.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return quality, err
 	}
@@ -293,7 +293,7 @@ func (store *Store) ReadLimitUpWindow(ctx context.Context, fromDate, asOf, scope
 		from.After(until) || until.Sub(from) > 365*24*time.Hour || !limitup.ValidScope(scope) {
 		return dataset, fmt.Errorf("%w: invalid bounded event window", limitup.ErrInvalid)
 	}
-	transaction, err := store.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	transaction, err := store.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return dataset, err
 	}
@@ -391,7 +391,7 @@ func (store *Store) ReadLimitUpStockStats(ctx context.Context, fromDate, asOf, s
 		unique = append(unique, code)
 	}
 
-	transaction, err := store.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	transaction, err := store.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return window, err
 	}

@@ -1,66 +1,25 @@
+import type { components } from './schema'
 import type { ApiEnvelope } from './types'
 
-export type ThsFocusStatus = 'not_collected' | 'complete'
-
-export interface ThsFocusStock {
-  code: string
-  name: string
-  market_id: number
-  continue_num: number
-  reason: string
-  reason_detail: string
-  high_days: string
-  change_percent: number | null
-}
-
-export interface ThsFocusBlock {
-  code: string
-  name: string
-  change: number | null
-  limit_up_count: number
-  stocks: ThsFocusStock[]
-}
-
-export interface ThsFocusTabStock {
-  code: string
-  name: string
-  market_id: number
-  reason: string
-  abnormal_reason: string
-  detail_reason: string
-}
-
-export interface ThsFocusTab {
-  name: string
-  rank: number
-  stocks: ThsFocusTabStock[]
-}
-
-export interface ThsFocusLevel {
-  height: number
-  stocks: ThsFocusStock[]
-}
-
-export interface ThsFocusSnapshot {
-  trade_date: string
-  source: 'ths_focus'
+export type ThsFocusStatus = components['schemas']['ThsFocusArchive']['status']
+export type ThsFocusStock = components['schemas']['ThsFocusStock']
+export type ThsFocusBlock = components['schemas']['ThsFocusSnapshot']['blocks'][number]
+export type ThsFocusTabStock = components['schemas']['ThsFocusTabStock']
+export type ThsFocusTab = components['schemas']['ThsFocusTab']
+export type ThsFocusLevel = components['schemas']['ThsFocusSnapshot']['ladder'][number]
+export type ThsFocusSnapshot = Omit<
+  components['schemas']['ThsFocusSnapshot'],
+  'scope' | 'market' | 'comparison'
+> & {
   scope: string
-  market_scope: 'source_default'
-  fetched_at: string
-  source_date_verified: boolean
-  blocks: ThsFocusBlock[]
-  ladder: ThsFocusLevel[]
-  tabs?: ThsFocusTab[] | null
-  tab_date_verified?: boolean
   market: unknown
   comparison: unknown
-  limitations: string[]
 }
-
-export interface ThsFocusPayload {
-  trade_date: string
+export type ThsFocusPayload = Omit<
+  components['schemas']['ThsFocusArchive'],
+  'scope' | 'snapshot'
+> & {
   scope: string
-  status: ThsFocusStatus
   snapshot?: ThsFocusSnapshot | null
 }
 

@@ -37,7 +37,7 @@ func collectBoardDailyCloseBackfill(cfg config.Config, from, to string) error {
 	if err != nil || toDate.Format("2006-01-02") != to {
 		return fmt.Errorf("to must use YYYY-MM-DD")
 	}
-	store, err := sqlite.OpenWithReadConns(cfg.DatabasePath, cfg.SQLiteReadConns)
+	store, err := sqlite.OpenWithCold(cfg.DatabasePath, cfg.ColdDatabasePath, cfg.SQLiteReadConns)
 	if err != nil {
 		return err
 	}
@@ -54,7 +54,7 @@ func collectBoardDailyCloseBackfill(cfg config.Config, from, to string) error {
 	}
 	client := eastmoney.NewClient(cfg.UpstreamBaseURL, upstreamResult.Client, cfg.PageSize).
 		WithQuoteBaseURLs(cfg.QuoteBaseURLs).WithUpstreamGuard(upstreamResult.Guard)
-	service := collector.New(client, store, logger)
+	service := collector.New(client, store, logger).WithAllowMissingQuotes(cfg.AllowMissingQuotes)
 	report, err := service.CollectBoardDailyCloseBackfill(ctx, fromDate, toDate)
 	if err != nil {
 		return err

@@ -76,8 +76,23 @@ func (r *Router[T]) Do(ctx context.Context, operation func(context.Context, T) e
 		return fmt.Errorf("%s: %w", r.name, ErrProvidersUnavailable)
 	}
 	var combined error
-	for _, entry := range entries {
-		err := operation(ctx, entry.source)
+	for index, entry := range entries {
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if index < len(entries)-1 {
+			if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+				if remaining := time.Until(deadline); remaining > 0 {
+					budget := time.Duration(float64(remaining) * 0.6)
+					if budget > 0 && budget < remaining {
+						attemptCtx, cancel = context.WithTimeout(ctx, budget)
+					}
+				}
+			}
+		}
+		err := operation(attemptCtx, entry.source)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			r.recover(entry.name)
 			return nil
@@ -91,6 +106,14 @@ func (r *Router[T]) Do(ctx context.Context, operation func(context.Context, T) e
 		}
 	}
 	return combined
+}
+
+func (r *Router[T]) primaryHealthy() bool {
+	if r == nil || len(r.entries) == 0 {
+		return false
+	}
+	healthy := r.healthy()
+	return len(healthy) > 0 && healthy[0].name == r.entries[0].name
 }
 
 func (r *Router[T]) healthy() []providerEntry[T] {

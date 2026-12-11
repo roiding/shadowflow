@@ -411,6 +411,12 @@ func (c *Client) fetchStockQuoteBatch(ctx context.Context, params url.Values) (q
 func (c *Client) fetchQuotePage(ctx context.Context, path string, params url.Values) (quoteResponse, []map[string]json.RawMessage, error) {
 	var fallbackErr error
 	for index, baseURL := range c.quoteBaseURLs {
+		if err := ctx.Err(); err != nil {
+			if fallbackErr != nil {
+				return quoteResponse{}, nil, fallbackErr
+			}
+			return quoteResponse{}, nil, err
+		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+path+"?"+params.Encode(), nil)
 		if err != nil {
 			return quoteResponse{}, nil, err
@@ -420,7 +426,7 @@ func (c *Client) fetchQuotePage(ctx context.Context, path string, params url.Val
 		response, err := c.guard.Do(ctx, request)
 		if err != nil {
 			fallbackErr = errors.Join(fallbackErr, fmt.Errorf("%s: %w", baseURL, err))
-			if index+1 < len(c.quoteBaseURLs) {
+			if ctx.Err() == nil && index+1 < len(c.quoteBaseURLs) {
 				continue
 			}
 			break

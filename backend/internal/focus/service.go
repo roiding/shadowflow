@@ -272,8 +272,7 @@ func (s *Service) ScanWith(ctx context.Context, request ScanRequest) (Result, er
 		if err != nil {
 			return result, err
 		}
-		conceptRows[date] = indexRecords(records, graymarket.RankConcept)
-		stockRows[date] = indexRecords(records, graymarket.RankStock)
+		conceptRows[date], stockRows[date] = indexFocusRecords(records)
 	}
 
 	rejections := &rejectionBuffer{}
@@ -534,14 +533,22 @@ type dayRow struct {
 	metric DailyMetric
 }
 
-func indexRecords(records []graymarket.RankRecord, rankType graymarket.RankType) map[string]dayRow {
-	result := make(map[string]dayRow)
+func indexFocusRecords(records []graymarket.RankRecord) (map[string]dayRow, map[string]dayRow) {
+	concepts := make(map[string]dayRow)
+	stocks := make(map[string]dayRow)
 	for _, record := range records {
-		if record.RankType == rankType && record.QuoteAvailable {
-			result[record.Code] = dayRow{name: record.Name, market: record.Market, metric: metricFor(record)}
+		if record.RankType == graymarket.RankIndustry || !record.QuoteAvailable {
+			continue
+		}
+		row := dayRow{name: record.Name, market: record.Market, metric: metricFor(record)}
+		switch record.RankType {
+		case graymarket.RankConcept:
+			concepts[record.Code] = row
+		case graymarket.RankStock:
+			stocks[record.Code] = row
 		}
 	}
-	return result
+	return concepts, stocks
 }
 
 func commonCodes(dates []string, records map[string]map[string]dayRow) []string {
@@ -601,7 +608,7 @@ func evaluateConditions(metric DailyMetric, conditions []Condition, mode MatchMo
 	for _, condition := range conditions {
 		actual := metricValue(metric, condition.Field)
 		available := metricFieldAvailable(metric, condition.Field)
-		passed := conditionMatches(metric, condition)
+		passed := available && compareCondition(actual, condition)
 		evaluation.Conditions = append(evaluation.Conditions, ConditionEvaluation{
 			Condition: condition, ActualValue: actual, Available: available, Passed: passed,
 		})
@@ -621,7 +628,10 @@ func conditionMatches(metric DailyMetric, condition Condition) bool {
 	if !metricFieldAvailable(metric, condition.Field) {
 		return false
 	}
-	actual := metricValue(metric, condition.Field)
+	return compareCondition(metricValue(metric, condition.Field), condition)
+}
+
+func compareCondition(actual float64, condition Condition) bool {
 	switch condition.Operator {
 	case OperatorGT:
 		return actual > condition.Value
@@ -642,7 +652,9 @@ func conditionMatches(metric DailyMetric, condition Condition) bool {
 
 func metricFieldAvailable(metric DailyMetric, field Field) bool {
 	switch field {
-	case FieldControlCoefficient, FieldDarkMoney, FieldRegularMoney, FieldMainMoneyInflow:
+	case FieldControlCoefficient:
+		return metric.MoneyAvailable && metric.Turnover > 0
+	case FieldDarkMoney, FieldRegularMoney, FieldMainMoneyInflow:
 		return metric.MoneyAvailable
 	case FieldDarkActivity, FieldDarkInflowRatio, FieldRank, FieldUpCount, FieldFlatCount, FieldDownCount:
 		return metric.RankAvailable

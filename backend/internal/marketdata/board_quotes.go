@@ -22,6 +22,10 @@ func NewBoardQuoteService(router *Router[BoardQuoteProvider]) *BoardQuoteService
 	return &BoardQuoteService{router: router}
 }
 
+func (s *BoardQuoteService) primaryHealthy() bool {
+	return s != nil && s.router.primaryHealthy()
+}
+
 func (s *BoardQuoteService) FetchBoardQuotes(ctx context.Context, rankType graymarket.RankType) ([]graymarket.BoardQuote, error) {
 	var result []graymarket.BoardQuote
 	err := s.router.Do(ctx, func(ctx context.Context, provider BoardQuoteProvider) error {

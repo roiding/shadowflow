@@ -33,7 +33,7 @@ func (source *LimitUpLiveDarkMoneySource) ReadLiveDarkMoney(
 	records := make([]graymarket.RankRecord, 0, len(codes))
 	seen := make(map[string]struct{}, len(codes))
 	for _, code := range codes {
-		if len(code) != 6 {
+		if !validSixDigitCode(code) {
 			continue
 		}
 		if _, duplicate := seen[code]; duplicate {
