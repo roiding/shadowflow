@@ -161,7 +161,9 @@ WHERE member.trade_date=board.trade_date AND member.board_type=board.board_type 
 
 func checkRelationRun(ctx context.Context, tx *sql.Tx, runID, tradeDate string) error {
 	var live int
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM relation_sync_run WHERE run_id=? AND trade_date=? AND status='running')`, runID, tradeDate).Scan(&live); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM relation_sync_run
+WHERE run_id=? AND trade_date=? AND status='running' AND (lease_until IS NULL OR julianday(lease_until)>julianday(?)))`,
+		runID, tradeDate, formatTimestamp(time.Now())).Scan(&live); err != nil {
 		return err
 	}
 	if live == 0 {

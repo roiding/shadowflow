@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -73,6 +73,10 @@ relation_source,relation_scope,detected_at,raw_data) VALUES (?,?,?,?,?,?,?,?,?,?
 	return tx.Commit()
 }
 
+const newerRelationSnapshotSQL = `EXISTS(SELECT 1 FROM relation_sync_run WHERE trade_date>?1 AND status='success')
+OR EXISTS(SELECT 1 FROM stock_board_relation_baseline WHERE baseline_date>?1)
+OR EXISTS(SELECT 1 FROM stock_board_relation_change WHERE effective_date>?1)`
+
 func (s *Store) ApplyRelationScan(ctx context.Context, runID, tradeDate string, detectedAt time.Time) (repository.RelationApplyResult, error) {
 	const minimumRetainedPercent = 90
 
@@ -83,6 +87,16 @@ func (s *Store) ApplyRelationScan(ctx context.Context, runID, tradeDate string, 
 	}
 	defer tx.Rollback()
 
+	if err := checkRelationRun(ctx, tx, runID, tradeDate); err != nil {
+		return result, err
+	}
+	var newerSnapshot bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+newerRelationSnapshotSQL, tradeDate).Scan(&newerSnapshot); err != nil {
+		return result, err
+	}
+	if newerSnapshot {
+		return result, fmt.Errorf("%w: a newer relation snapshot is already published", repository.ErrRelationScanRejected)
+	}
 	var checkpointOwner string
 	checkpointErr := tx.QueryRowContext(ctx, `SELECT owner_run_id FROM relation_scan_checkpoint WHERE trade_date=?`, tradeDate).Scan(&checkpointOwner)
 	if checkpointErr != nil && checkpointErr != sql.ErrNoRows {
@@ -176,22 +190,7 @@ AND current.relation_scope=stage.relation_scope AND `+currentTracked+`
 			if err := upsertTrackedRelationCurrent(ctx, tx, runID, tradeDate, result.RelationCount); err != nil {
 				return result, err
 			}
-			finishedAt := time.Now().UTC()
-			if _, err := tx.ExecContext(ctx, `UPDATE relation_sync_run SET status='success',lease_until=NULL,board_count=?,relation_count=?,
-added_count=0,removed_count=0,baseline_built=0,finished_at=?,duration_ms=?,error_code='',error_message=''
-WHERE run_id=?`, boardCount, result.RelationCount, formatTimestamp(finishedAt), finishedAt.Sub(detectedAt).Milliseconds(), runID); err != nil {
-				return result, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_stage WHERE run_id=?`, runID); err != nil {
-				return result, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM relation_scan_checkpoint WHERE trade_date=? AND owner_run_id=?`, tradeDate, runID); err != nil {
-				return result, err
-			}
-			if err := tx.Commit(); err != nil {
-				return result, err
-			}
-			return result, nil
+			return result, finishRelationScan(ctx, tx, runID, tradeDate, detectedAt, boardCount, result)
 		}
 		// A same-day retry with a different membership set must replace that
 		// day's net change set. Restore the state that existed before the
@@ -303,23 +302,24 @@ AND stage.relation_source=current.relation_source AND stage.relation_scope=curre
 		}
 	}
 
+	return result, finishRelationScan(ctx, tx, runID, tradeDate, detectedAt, boardCount, result)
+}
+
+func finishRelationScan(ctx context.Context, tx *sql.Tx, runID, tradeDate string, startedAt time.Time, boardCount int, result repository.RelationApplyResult) error {
 	finishedAt := time.Now().UTC()
 	if _, err := tx.ExecContext(ctx, `UPDATE relation_sync_run SET status='success',lease_until=NULL,board_count=?,relation_count=?,
 added_count=?,removed_count=?,baseline_built=?,finished_at=?,duration_ms=?,error_code='',error_message=''
 WHERE run_id=?`, boardCount, result.RelationCount, result.AddedCount, result.RemovedCount, boolInt(result.BaselineBuilt),
-		formatTimestamp(finishedAt), finishedAt.Sub(detectedAt).Milliseconds(), runID); err != nil {
-		return result, err
+		formatTimestamp(finishedAt), finishedAt.Sub(startedAt).Milliseconds(), runID); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_stage WHERE run_id=?`, runID); err != nil {
-		return result, err
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM relation_scan_checkpoint WHERE trade_date=? AND owner_run_id=?`, tradeDate, runID); err != nil {
-		return result, err
+		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return result, err
-	}
-	return result, nil
+	return tx.Commit()
 }
 
 func upsertTrackedRelationCurrent(ctx context.Context, tx *sql.Tx, runID, tradeDate string, expected int) error {
@@ -355,17 +355,24 @@ func (s *Store) FailRelationSync(ctx context.Context, run repository.RelationSyn
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_stage WHERE run_id=?`, run.RunID); err != nil {
-		return err
-	}
 	var finished any
 	if run.FinishedAt != nil {
 		finished = formatTimestamp(*run.FinishedAt)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE relation_sync_run SET status=?,board_count=?,relation_count=?,
-added_count=?,removed_count=?,baseline_built=?,finished_at=?,duration_ms=?,error_code=?,error_message=?,lease_until=NULL WHERE run_id=?`,
+	updated, err := tx.ExecContext(ctx, `UPDATE relation_sync_run SET status=?,board_count=?,relation_count=?,
+added_count=?,removed_count=?,baseline_built=?,finished_at=?,duration_ms=?,error_code=?,error_message=?,lease_until=NULL
+WHERE run_id=? AND trade_date=? AND status='running'`,
 		string(run.Status), run.BoardCount, run.RelationCount, run.AddedCount, run.RemovedCount, boolInt(run.BaselineBuilt),
-		finished, run.DurationMS, run.ErrorCode, run.ErrorMessage, run.RunID); err != nil {
+		finished, run.DurationMS, run.ErrorCode, run.ErrorMessage, run.RunID, run.TradeDate)
+	if err != nil {
+		return err
+	}
+	if count, err := updated.RowsAffected(); err != nil {
+		return err
+	} else if count == 0 {
+		return ErrRelationCheckpointLost
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM stock_board_relation_stage WHERE run_id=?`, run.RunID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -488,123 +495,132 @@ func scanRelationSyncRuns(rows *sql.Rows) ([]repository.RelationSyncRun, error) 
 }
 
 func (s *Store) StockBoardRelations(ctx context.Context, stockCode, asOf string) ([]graymarket.StockBoardRelation, error) {
-	return s.relationsAsOf(ctx, asOf, "stock_code=?", []any{stockCode}, "board_type,source_order,board_code")
+	return s.StockBoardRelationsBatch(ctx, []string{stockCode}, asOf)
 }
 
 func (s *Store) StockBoardRelationsBatch(ctx context.Context, stockCodes []string, asOf string) ([]graymarket.StockBoardRelation, error) {
+	return s.relationsByCodes(ctx, asOf, "", stockCodes)
+}
+
+func (s *Store) BoardStockRelations(ctx context.Context, boardType graymarket.BoardType, boardCode, asOf string) ([]graymarket.StockBoardRelation, error) {
+	return s.BoardStockRelationsBatch(ctx, boardType, []string{boardCode}, asOf)
+}
+
+func (s *Store) BoardStockRelationsBatch(ctx context.Context, boardType graymarket.BoardType, boardCodes []string, asOf string) ([]graymarket.StockBoardRelation, error) {
+	if boardType == "" {
+		return []graymarket.StockBoardRelation{}, nil
+	}
+	return s.relationsByCodes(ctx, asOf, boardType, boardCodes)
+}
+
+func (s *Store) relationsByCodes(ctx context.Context, asOf string, boardType graymarket.BoardType, codes []string) ([]graymarket.StockBoardRelation, error) {
 	const batchSize = 400
-	unique := make([]string, 0, len(stockCodes))
-	seen := make(map[string]struct{}, len(stockCodes))
-	for _, code := range stockCodes {
-		if code == "" {
-			continue
+	unique := make([]string, 0, len(codes))
+	for _, code := range codes {
+		if code != "" && !graymarket.IsExcludedMembershipBoard(boardType, code, "") {
+			unique = append(unique, code)
 		}
-		if _, exists := seen[code]; exists {
-			continue
-		}
-		seen[code] = struct{}{}
-		unique = append(unique, code)
 	}
 	if len(unique) == 0 {
 		return []graymarket.StockBoardRelation{}, nil
 	}
+	slices.Sort(unique)
+	unique = slices.Compact(unique)
+	tx, err := s.readDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var useCurrent bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM relation_sync_run WHERE trade_date<=?1 AND status='success')
+AND NOT (`+newerRelationSnapshotSQL+`)`, asOf).Scan(&useCurrent); err != nil {
+		return nil, err
+	}
+	filter, orderBy := "stock_code", "stock_code,board_type,source_order,board_code"
+	if boardType != "" {
+		filter, orderBy = "board_type=? AND board_code", "board_code,stock_code"
+	}
 	result := make([]graymarket.StockBoardRelation, 0, len(unique)*2)
-	for start := 0; start < len(unique); start += batchSize {
-		end := min(start+batchSize, len(unique))
-		chunk := unique[start:end]
+	for chunk := range slices.Chunk(unique, batchSize) {
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
-		args := make([]any, 0, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		if boardType != "" {
+			args = append(args, string(boardType))
+		}
 		for _, code := range chunk {
 			args = append(args, code)
 		}
-		relations, err := s.relationsAsOf(ctx, asOf, "stock_code IN ("+placeholders+")",
-			args, "stock_code,board_type,source_order,board_code")
+		relations, err := readRelationBatch(ctx, tx, asOf, useCurrent, filter+" IN ("+placeholders+")", args, orderBy)
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, relations...)
 	}
-	sort.SliceStable(result, func(left, right int) bool {
-		if result[left].StockCode != result[right].StockCode {
-			return result[left].StockCode < result[right].StockCode
-		}
-		if result[left].BoardType != result[right].BoardType {
-			return result[left].BoardType < result[right].BoardType
-		}
-		if result[left].SourceOrder != result[right].SourceOrder {
-			return result[left].SourceOrder < result[right].SourceOrder
-		}
-		return result[left].BoardCode < result[right].BoardCode
-	})
 	return result, nil
 }
 
 // CurrentBoardMembershipStats returns the current stored board breadth used
 // only to weight Eastmoney fallback labels. It does not scan upstream.
 func (s *Store) CurrentBoardMembershipStats(ctx context.Context) (map[string]int, int, error) {
-	tracked := trackedMembershipSQL("")
-	rows, err := s.readDB().QueryContext(ctx, `SELECT board_type,board_code,count(DISTINCT stock_code)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT board_type,board_code,board_name,stock_code
 FROM stock_board_relation_current
-WHERE NOT (stock_market=0 AND stock_code LIKE '92%') AND `+tracked+`
-GROUP BY board_type,board_code`)
+WHERE NOT (stock_market=0 AND stock_code LIKE '92%')
+ORDER BY board_type,board_code,stock_code`)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	counts := make(map[string]int)
+	stocks := make(map[string]struct{}, 4096)
+	var lastBoardType, lastBoardCode, lastBoardName, lastStockCode string
+	var lastExcluded bool
+	var boardCount int
+	flushBoard := func() {
+		if lastBoardCode != "" && boardCount > 0 {
+			counts[limitup.BoardThemeKey(lastBoardType, lastBoardCode)] = boardCount
+		}
+	}
 	for rows.Next() {
-		var boardType, boardCode string
-		var count int
-		if err := rows.Scan(&boardType, &boardCode, &count); err != nil {
+		var boardType, boardCode, boardName, stockCode string
+		if err := rows.Scan(&boardType, &boardCode, &boardName, &stockCode); err != nil {
 			return nil, 0, err
 		}
-		counts[limitup.BoardThemeKey(boardType, boardCode)] = count
+		if boardType != lastBoardType || boardCode != lastBoardCode {
+			flushBoard()
+			lastBoardType, lastBoardCode, lastBoardName = boardType, boardCode, boardName
+			lastStockCode = ""
+			boardCount = 0
+			lastExcluded = graymarket.IsExcludedMembershipBoard(graymarket.BoardType(boardType), boardCode, boardName)
+		} else if boardName != lastBoardName {
+			lastBoardName = boardName
+			lastExcluded = graymarket.IsExcludedMembershipBoard(graymarket.BoardType(boardType), boardCode, boardName)
+		}
+		if lastExcluded {
+			continue
+		}
+		if stockCode != lastStockCode {
+			lastStockCode = stockCode
+			boardCount++
+			stocks[stockCode] = struct{}{}
+		}
 	}
+	flushBoard()
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	if err := rows.Close(); err != nil {
-		return nil, 0, err
-	}
-	var documents int
-	if err := s.readDB().QueryRowContext(ctx, `SELECT count(DISTINCT stock_code) FROM stock_board_relation_current
-WHERE NOT (stock_market=0 AND stock_code LIKE '92%') AND `+tracked).Scan(&documents); err != nil {
-		return nil, 0, err
-	}
-	return counts, documents, nil
+	return counts, len(stocks), nil
 }
 
-func (s *Store) BoardStockRelations(ctx context.Context, boardType graymarket.BoardType, boardCode, asOf string) ([]graymarket.StockBoardRelation, error) {
-	return s.relationsAsOf(ctx, asOf, "board_type=? AND board_code=?", []any{string(boardType), boardCode}, "stock_code")
-}
-
-func (s *Store) BoardStockRelationsBatch(ctx context.Context, boardType graymarket.BoardType, boardCodes []string, asOf string) ([]graymarket.StockBoardRelation, error) {
-	unique := make([]string, 0, len(boardCodes))
-	seen := make(map[string]struct{}, len(boardCodes))
-	for _, code := range boardCodes {
-		if code == "" {
-			continue
+func readRelationBatch(ctx context.Context, tx *sql.Tx, asOf string, useCurrent bool, filter string, filterArgs []any, orderBy string) ([]graymarket.StockBoardRelation, error) {
+	if useCurrent {
+		rows, err := tx.QueryContext(ctx, `SELECT stock_code,stock_market,stock_name,board_code,board_name,board_type,source_order,
+       relation_source,relation_scope,since_date,detected_at,raw_data
+FROM stock_board_relation_current WHERE `+filter+` AND `+trackedMembershipSQL("")+` ORDER BY `+orderBy, filterArgs...)
+		if err != nil {
+			return nil, err
 		}
-		if _, exists := seen[code]; exists {
-			continue
-		}
-		seen[code] = struct{}{}
-		unique = append(unique, code)
+		return scanRelations(rows)
 	}
-	if len(unique) == 0 {
-		return []graymarket.StockBoardRelation{}, nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
-	args := make([]any, 0, len(unique)+1)
-	args = append(args, string(boardType))
-	for _, code := range unique {
-		args = append(args, code)
-	}
-	return s.relationsAsOf(ctx, asOf, "board_type=? AND board_code IN ("+placeholders+")",
-		args, "board_code,stock_code")
-}
-
-func (s *Store) relationsAsOf(ctx context.Context, asOf, filter string, filterArgs []any, orderBy string) ([]graymarket.StockBoardRelation, error) {
 	query := `WITH selected_baseline AS (
     SELECT max(baseline_date) AS baseline_date FROM stock_board_relation_baseline WHERE baseline_date<=?
 ), events AS (
@@ -628,7 +644,7 @@ FROM latest WHERE event_rank=1 AND change_type='added' AND ` + trackedMembership
 	args = append(args, filterArgs...)
 	args = append(args, asOf)
 	args = append(args, filterArgs...)
-	rows, err := s.readDB().QueryContext(ctx, query, args...)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

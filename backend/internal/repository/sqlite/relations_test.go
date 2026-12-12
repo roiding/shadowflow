@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -119,6 +120,87 @@ func TestRelationHistoryTracksNewBoardsAndIndustryChanges(t *testing.T) {
 	}
 	if seen["industry:BK001"] || !seen["industry:BK003"] || !seen["concept:BK103"] {
 		t.Fatalf("industry replacement or new concept was lost: records=%+v", after)
+	}
+}
+
+func TestRelationReadsUseLatestObservationWithoutChangingHistory(testingT *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		testingT.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	const firstDay, latestDay = "2026-11-12", "2026-11-13"
+	original := testRelation("000001", "原股名", "BK7000", "原题材", graymarket.BoardConcept, 101)
+	applyTestRelationRun(testingT, store, ctx, "original", firstDay, []graymarket.StockBoardRelation{original})
+	updated := []graymarket.StockBoardRelation{testRelation("000001", "新股名", "BK7000", "新题材", graymarket.BoardConcept, 110)}
+	result := applyTestRelationRun(testingT, store, ctx, "renamed", latestDay, updated)
+	if result.AddedCount != 0 || result.RemovedCount != 0 {
+		testingT.Fatalf("metadata refresh generated changes: %+v", result)
+	}
+	check := func(records []graymarket.StockBoardRelation, readErr error) {
+		testingT.Helper()
+		if readErr != nil || len(records) != 1 || records[0].StockName != updated[0].StockName || records[0].BoardName != updated[0].BoardName ||
+			records[0].SourceOrder != updated[0].SourceOrder || !records[0].DetectedAt.Equal(updated[0].DetectedAt) || records[0].EffectiveDate != firstDay {
+			testingT.Fatalf("latest observation or original membership date missing: records=%+v err=%v", records, readErr)
+		}
+	}
+	check(store.StockBoardRelations(ctx, original.StockCode, latestDay))
+	check(store.BoardStockRelations(ctx, original.BoardType, original.BoardCode, "2026-11-14"))
+	check(store.StockBoardRelationsBatch(ctx, []string{original.StockCode}, latestDay))
+	check(store.BoardStockRelationsBatch(ctx, original.BoardType, []string{original.BoardCode}, latestDay))
+	history, err := store.StockBoardRelations(ctx, original.StockCode, firstDay)
+	if err != nil || len(history) != 1 || history[0].StockName != original.StockName || history[0].BoardName != original.BoardName {
+		testingT.Fatalf("historical query borrowed later names: records=%+v err=%v", history, err)
+	}
+}
+
+func TestRelationPublicationRequiresLiveMatchingRun(testingT *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		testingT.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	const day = "2026-11-13"
+	baseline := testRelation("000001", "原成员", "BK7000", "机器人", graymarket.BoardConcept, 1)
+	applyTestRelationRun(testingT, store, ctx, "baseline", day, []graymarket.StockBoardRelation{baseline})
+	for _, attempt := range []struct {
+		runID     string
+		tradeDate string
+		wantErr   error
+	}{
+		{"missing", day, ErrRelationCheckpointLost},
+		{"failed", day, ErrRelationCheckpointLost},
+		{"expired", day, ErrRelationCheckpointLost},
+		{"mismatched", "2026-11-14", ErrRelationCheckpointLost},
+		{"backdated", "2026-11-12", repository.ErrRelationScanRejected},
+	} {
+		testingT.Run(attempt.runID, func(test *testing.T) {
+			if attempt.runID != "missing" {
+				checkpointRun(test, store, attempt.runID, attempt.tradeDate)
+			}
+			publishDate := attempt.tradeDate
+			switch attempt.runID {
+			case "failed":
+				failCheckpointRun(test, store, attempt.runID, day)
+			case "expired":
+				execMembershipFixture(test, store, ctx, `UPDATE relation_sync_run SET lease_until=? WHERE run_id=?`, formatTimestamp(time.Now().Add(-time.Minute)), attempt.runID)
+			case "mismatched":
+				publishDate = day
+			}
+			proposed := testRelation("000002", "错误成员", "BK7000", "机器人", graymarket.BoardConcept, 1)
+			if err := store.StageRelations(ctx, attempt.runID, []graymarket.StockBoardRelation{proposed}); err != nil {
+				test.Fatal(err)
+			}
+			if _, err := store.ApplyRelationScan(ctx, attempt.runID, publishDate, time.Now()); !errors.Is(err, attempt.wantErr) {
+				test.Fatalf("invalid publication: got %v, want %v", err, attempt.wantErr)
+			}
+		})
+	}
+	members, err := store.BoardStockRelations(ctx, baseline.BoardType, baseline.BoardCode, day)
+	if err != nil || len(members) != 1 || members[0].StockCode != baseline.StockCode {
+		testingT.Fatalf("rejected publication replaced the snapshot: records=%+v err=%v", members, err)
 	}
 }
 
@@ -351,7 +433,42 @@ func TestRelationScanRejectsLargeUnexpectedShrink(t *testing.T) {
 	}
 }
 
-func applyTestRelationRun(t *testing.T, store *Store, ctx context.Context, runID, tradeDate string, relations []graymarket.StockBoardRelation) repository.RelationApplyResult {
+func BenchmarkRelationSnapshotReads(bench *testing.B) {
+	store, err := Open(":memory:")
+	if err != nil {
+		bench.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	const day = "2026-11-13"
+	members := make([]graymarket.StockBoardRelation, 0, 20000)
+	for board := range 200 {
+		boardCode := fmt.Sprintf("BK%04d", 7000+board)
+		for member := range 100 {
+			stockCode := fmt.Sprintf("%06d", 600000+(board*10+member)%2000)
+			members = append(members, testRelation(stockCode, "样本股", boardCode, "智能制造", graymarket.BoardConcept, board+1))
+		}
+	}
+	applyTestRelationRun(bench, store, ctx, "sample", day, members)
+	bench.Run("Board", func(bench *testing.B) {
+		for bench.Loop() {
+			records, err := store.BoardStockRelations(ctx, graymarket.BoardConcept, "BK7000", day)
+			if err != nil || len(records) != 100 {
+				bench.Fatalf("members=%d err=%v", len(records), err)
+			}
+		}
+	})
+	bench.Run("Breadth", func(bench *testing.B) {
+		for bench.Loop() {
+			counts, documents, err := store.CurrentBoardMembershipStats(ctx)
+			if err != nil || documents != 2000 || len(counts) != 200 {
+				bench.Fatalf("boards=%d documents=%d err=%v", len(counts), documents, err)
+			}
+		}
+	})
+}
+
+func applyTestRelationRun(t testing.TB, store *Store, ctx context.Context, runID, tradeDate string, relations []graymarket.StockBoardRelation) repository.RelationApplyResult {
 	t.Helper()
 	startedAt := time.Now().UTC()
 	run := repository.RelationSyncRun{RunID: runID, TradeDate: tradeDate, Status: repository.RunRunning, StartedAt: startedAt}
